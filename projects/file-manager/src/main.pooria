@@ -1,0 +1,24 @@
+# Entry point for the file manager.
+#
+#   por run projects/file-manager/src/main.pooria
+#   open http://localhost:8088/
+#   admin@example.com / member@example.com / other@example.com  (PooriaDemo2026)
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Drive",
+  "port": 8088,
+  "db_path": "./data/file-manager.db"
+}).
+let db be app.open_store(cfg.db_path).
+let applied be app.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if app.seed(db) then
+  print("[seed] demo accounts and files installed (password PooriaDemo2026)").
+end
+bootstrap.serve(app.build(db, true), cfg, "Drive: " + cfg.base_url + "/").

@@ -1,0 +1,176 @@
+# Test suite for the device-inventory REST API.
+#
+# Requests are dispatched through Web.dispatch inside this process - the
+# same entry point the socket server uses - so routing, middleware,
+# authentication and JSON serialisation are all exercised without a port.
+# Run with:  por test projects/rest-api/tests
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/domain".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/rest-api.db").
+domain.migrate(db).
+domain.seed(db).
+let r be app.build(db, "test-secret-at-least-16-chars-long", false).
+
+function login(app_map as Map[Any, Any], email as Text, password as Text) as Text
+  let body as Map[Any, Any] be {"email": email, "password": password}.
+  let resp be http.post(app_map, "/api/v1/auth/login", JSON.stringify(body)).
+  let payload as Map[Any, Any] be http.data(resp).
+  return values.text_of(payload, "token", "").
+end
+
+function admin_token() as Text
+  return login(r.app, "admin@example.com", "PooriaDemo2026").
+end
+
+function viewer_token() as Text
+  return login(r.app, "viewer@example.com", "PooriaDemo2026").
+end
+
+let s be testkit.suite("rest-api").
+
+testkit.test(s, "health endpoint reports ok", function() as Void
+  let resp be http.get(r.app, "/healthz").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.equal_text(values.text_of(http.data(resp), "status", ""), "ok", "status field").
+end).
+
+testkit.test(s, "login rejects a wrong password", function() as Void
+  let body as Map[Any, Any] be {"email": "admin@example.com", "password": "not-the-password"}.
+  let resp be http.post(r.app, "/api/v1/auth/login", JSON.stringify(body)).
+  testkit.equal_int(http.status(resp), 401, "status").
+  testkit.equal_text(http.error_code(resp), "unauthorized", "error code").
+end).
+
+testkit.test(s, "login validates its body", function() as Void
+  let resp be http.post(r.app, "/api/v1/auth/login", "{\"email\": \"not-an-email\", \"password\": \"x\"}").
+  testkit.equal_int(http.status(resp), 400, "status").
+  testkit.equal_text(http.error_code(resp), "bad_request", "error code").
+end).
+
+testkit.test(s, "login issues a token that identifies the caller", function() as Void
+  let issued as Text be admin_token().
+  testkit.truth(Strings.length(issued) > 40, "token looks like a compact JWS").
+  let resp be http.with_auth(r.app, "GET", "/api/v1/auth/me", "", issued).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.equal_text(values.text_of(http.data(resp), "subject", ""), values.text_of(http.data(resp), "subject", "x"), "subject present").
+  testkit.contains(http.body(resp), "devices:write", "admin scopes include devices:write").
+end).
+
+testkit.test(s, "protected routes require a token", function() as Void
+  let resp be http.get(r.app, "/api/v1/devices").
+  testkit.equal_int(http.status(resp), 401, "status").
+  testkit.equal_text(http.error_code(resp), "unauthorized", "error code").
+end).
+
+testkit.test(s, "a viewer cannot write devices", function() as Void
+  let issued as Text be viewer_token().
+  let body as Text be "{\"name\": \"Nope\", \"serial\": \"NP-1\", \"site\": \"London Docklands\", \"status\": \"online\"}".
+  let resp be http.with_auth(r.app, "POST", "/api/v1/devices", body, issued).
+  testkit.equal_int(http.status(resp), 403, "status").
+  testkit.equal_text(http.error_code(resp), "forbidden", "error code").
+  testkit.contains(http.body(resp), "devices:write", "message names the scope").
+end).
+
+testkit.test(s, "list is paginated and filterable", function() as Void
+  let issued as Text be admin_token().
+  let resp be http.with_auth(r.app, "GET", "/api/v1/devices?per_page=5&page=2&sort=-name", "", issued).
+  testkit.equal_int(http.status(resp), 200, "status").
+  let data as Map[Any, Any] be http.data(resp).
+  let items as List[Any] be values.list_of(data, "items").
+  testkit.equal_int(len(items), 5, "page size").
+  let meta as Map[Any, Any] be values.map_of(data, "meta").
+  testkit.equal_int(values.int_of(meta, "total", 0), 12, "total devices").
+  testkit.equal_int(values.int_of(meta, "pages", 0), 3, "page count").
+
+  let filtered be http.with_auth(r.app, "GET", "/api/v1/devices?filter[status]=online&per_page=100", "", issued).
+  let fdata as Map[Any, Any] be http.data(filtered).
+  let fitems as List[Any] be values.list_of(fdata, "items").
+  testkit.truth(len(fitems) > 0, "online filter returns rows").
+  for item in fitems do
+    testkit.equal_text(values.text_of(Conversion.expect_map(item), "status", ""), "online", "filtered status").
+  end
+end).
+
+testkit.test(s, "search matches names and serials", function() as Void
+  let issued as Text be admin_token().
+  let resp be http.with_auth(r.app, "GET", "/api/v1/devices?q=rotterdam", "", issued).
+  let items as List[Any] be values.list_of(http.data(resp), "items").
+  testkit.equal_int(len(items), 4, "four devices at Rotterdam Port").
+end).
+
+testkit.test(s, "create validates required fields and unique serials", function() as Void
+  let issued as Text be admin_token().
+  let missing as Text be "{\"name\": \"Half a device\"}".
+  let bad be http.with_auth(r.app, "POST", "/api/v1/devices", missing, issued).
+  testkit.equal_int(http.status(bad), 400, "missing fields are rejected").
+  testkit.contains(http.body(bad), "serial", "error names the field").
+
+  let duplicate as Text be "{\"name\": \"Dupe\", \"serial\": \"GW-1001\", \"site\": \"London Docklands\", \"status\": \"online\"}".
+  let dup be http.with_auth(r.app, "POST", "/api/v1/devices", duplicate, issued).
+  testkit.equal_int(http.status(dup), 400, "duplicate serial rejected").
+  testkit.contains(http.body(dup), "serial", "error mentions serial").
+end).
+
+testkit.test(s, "create, patch, check in and delete a device", function() as Void
+  let issued as Text be admin_token().
+  let body as Text be "{\"name\": \"Test Rig\", \"serial\": \"TR-9999\", \"site\": \"Austin Campus\", \"status\": \"offline\", \"tags\": [\"test\"]}".
+  let created be http.with_auth(r.app, "POST", "/api/v1/devices", body, issued).
+  testkit.equal_int(http.status(created), 201, "created status").
+  let doc as Map[Any, Any] be http.data(created).
+  let id as Text be values.text_of(doc, "id", "").
+  testkit.truth(id != "", "id was generated").
+  testkit.truth(values.text_of(doc, "created_at", "") != "", "created_at set").
+
+  let patched be http.with_auth(r.app, "PATCH", "/api/v1/devices/" + id, "{\"status\": \"maintenance\"}", issued).
+  testkit.equal_int(http.status(patched), 200, "patch status").
+  testkit.equal_text(values.text_of(http.data(patched), "status", ""), "maintenance", "status changed").
+  testkit.equal_text(values.text_of(http.data(patched), "name", ""), "Test Rig", "untouched field preserved").
+
+  let checkin be http.with_auth(r.app, "POST", "/api/v1/devices/" + id + "/checkin", "", issued).
+  testkit.equal_int(http.status(checkin), 200, "checkin status").
+  testkit.equal_int(values.int_of(http.data(checkin), "checkins", 0), 1, "checkin counter").
+
+  let removed be http.with_auth(r.app, "DELETE", "/api/v1/devices/" + id, "", issued).
+  testkit.equal_int(http.status(removed), 204, "delete status").
+  let gone be http.with_auth(r.app, "GET", "/api/v1/devices/" + id, "", issued).
+  testkit.equal_int(http.status(gone), 404, "deleted device is gone").
+end).
+
+testkit.test(s, "unknown API routes return the JSON envelope", function() as Void
+  let issued as Text be admin_token().
+  let resp be http.with_auth(r.app, "GET", "/api/v1/nope", "", issued).
+  testkit.equal_int(http.status(resp), 404, "status").
+  testkit.equal_text(http.error_code(resp), "not_found", "error code").
+end).
+
+testkit.test(s, "OpenAPI document describes the registered routes", function() as Void
+  let resp be http.get(r.app, "/openapi.json").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "\"openapi\":\"3.0.3\"", "openapi version").
+  testkit.contains(http.body(resp), "/api/v1/devices", "devices path").
+  testkit.contains(http.body(resp), "devices:write", "scope annotation").
+end).
+
+testkit.test(s, "mutations are recorded in the audit trail", function() as Void
+  let issued as Text be admin_token().
+  let resp be http.with_auth(r.app, "GET", "/api/v1/audit?per_page=100", "", issued).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "device.create", "audit entry for create").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

@@ -1,0 +1,148 @@
+# CMS behaviour tests: public visibility, session login, CSRF, scopes,
+# revision history and the draft -> published workflow.
+
+use Strings.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/domain".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/cms.db").
+domain.migrate(db).
+domain.seed(db).
+let web be app.build(db, false).
+
+function admin_cookie() as Text
+  return http.login_form(web, "admin@example.com", "PooriaDemo2026").
+end
+
+function editor_cookie() as Text
+  return http.login_form(web, "editor@example.com", "PooriaDemo2026").
+end
+
+function id_from(location as Text) as Text
+  let prefix as Text be "/admin/posts/".
+  let rest as Text be Strings.slice(location, Strings.length(prefix), Strings.length(location)).
+  let q as Int be Strings.find(rest, "?").
+  if q >= 0 then
+    set rest to Strings.slice(rest, 0, q).
+  end
+  # rest is "<id>/edit"; keep the segment before the first '/'
+  let slash as Int be Strings.find(rest, "/").
+  if slash >= 0 then
+    return Strings.slice(rest, 0, slash).
+  end
+  return rest.
+end
+
+function new_post(cookie as Text, title as Text, body as Text, status as Text) as Map[Any, Any]
+  let token as Text be http.csrf_token(web, "/admin/posts/new", cookie).
+  let fields as Map[Any, Any] be {
+    "_csrf": token,
+    "title": title,
+    "slug": "",
+    "category": "Engineering",
+    "body": body,
+    "status": status,
+    "tags": "test, cms"
+  }.
+  return http.submit(web, "/admin/posts", fields, cookie).
+end
+
+let s be testkit.suite("cms").
+
+testkit.test(s, "the public site lists published posts only", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 200, "home status").
+  testkit.contains(http.body(resp), "Why POORIA statements end with a full stop", "published post visible").
+  testkit.falsity(Strings.contains(http.body(resp), "Draft: release notes for 0.2"), "draft hidden").
+end).
+
+testkit.test(s, "an anonymous admin visit redirects to the login page", function() as Void
+  let resp be http.get(web, "/admin").
+  testkit.equal_int(http.status(resp), 302, "redirect status").
+  testkit.contains(http.header(resp, "location"), "/login", "location header").
+end).
+
+testkit.test(s, "a bad password does not create a session", function() as Void
+  let resp be http.submit(web, "/login", {"email": "admin@example.com", "password": "wrong", "next": "/admin"}, "").
+  testkit.equal_int(http.status(resp), 200, "login page re-rendered").
+  testkit.contains(http.body(resp), "incorrect", "error message shown").
+  testkit.equal_text(http.session_cookie(resp), "", "no session cookie issued").
+end).
+
+testkit.test(s, "an editor can create a draft that stays private", function() as Void
+  let cookie as Text be editor_cookie().
+  testkit.truth(cookie != "", "session cookie issued").
+  let resp be new_post(cookie, "Editor draft", "This body is long enough to pass validation.", "draft").
+  testkit.equal_int(http.status(resp), 302, "post created and redirected").
+  testkit.contains(http.header(resp, "location"), "/admin/posts/", "redirect to the edit page").
+  let home as Map[Any, Any] be http.get(web, "/").
+  testkit.falsity(Strings.contains(http.body(home), "Editor draft"), "draft is not public").
+end).
+
+testkit.test(s, "a form post without a CSRF token is refused", function() as Void
+  let cookie as Text be editor_cookie().
+  let resp be http.submit(web, "/admin/posts", {"title": "No token", "body": "Body long enough to pass.", "category": "Engineering", "status": "draft"}, cookie).
+  testkit.equal_int(http.status(resp), 403, "forbidden").
+  testkit.contains(http.body(resp), "CSRF", "message explains the CSRF failure").
+end).
+
+testkit.test(s, "authors without cms:publish cannot publish", function() as Void
+  let cookie as Text be editor_cookie().
+  let created be new_post(cookie, "Should not publish", "Body text long enough to pass validation.", "draft").
+  let id as Text be id_from(http.header(created, "location")).
+  let token as Text be http.csrf_token(web, "/admin/posts/" + id + "/edit", cookie).
+  let resp be http.submit(web, "/admin/posts/" + id + "/publish", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(resp), 403, "publish refused").
+  testkit.contains(http.body(resp), "cms:publish", "message names the required scope").
+end).
+
+testkit.test(s, "an admin publishes a post and a revision is recorded", function() as Void
+  let cookie as Text be admin_cookie().
+  let created be new_post(cookie, "Release notes", "The admin publishes this post from the edit screen.", "draft").
+  let id as Text be id_from(http.header(created, "location")).
+  let token as Text be http.csrf_token(web, "/admin/posts/" + id + "/edit", cookie).
+  let published be http.submit(web, "/admin/posts/" + id + "/publish", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(published), 302, "publish redirects").
+  let post as Map[Any, Any] be orm.get(db, "posts", id).
+  testkit.equal_text(values.text_of(post, "status", ""), "published", "status updated").
+  testkit.truth(len(domain.revisions_for(db, id)) >= 1, "a revision was saved").
+  let home as Map[Any, Any] be http.get(web, "/").
+  testkit.contains(http.body(home), "Release notes", "post is now public").
+end).
+
+testkit.test(s, "invalid input re-renders the form with a message", function() as Void
+  let cookie as Text be admin_cookie().
+  let token as Text be http.csrf_token(web, "/admin/posts/new", cookie).
+  let resp be http.submit(web, "/admin/posts", {"_csrf": token, "title": "no", "body": "short", "category": "Engineering", "status": "draft"}, cookie).
+  testkit.equal_int(http.status(resp), 200, "form redisplayed").
+  testkit.contains(http.body(resp), "must be at least", "validation message").
+end).
+
+testkit.test(s, "slugs are unique and derived from the title", function() as Void
+  let cookie as Text be admin_cookie().
+  new_post(cookie, "Duplicate slug", "First body long enough for validation.", "draft").
+  new_post(cookie, "Duplicate slug", "Second body long enough for validation.", "draft").
+  let matches as List[Any] be orm.all(db, "posts").
+  let slugs as List[Any] be [].
+  for m in matches do
+    let post as Map[Any, Any] be Conversion.expect_map(m).
+    if values.text_of(post, "title", "") == "Duplicate slug" then
+      Collections.push(slugs, values.text_of(post, "slug", "")).
+    end
+  end
+  testkit.equal_int(len(slugs), 2, "two posts stored").
+  testkit.falsity(Conversion.expect_text(slugs[0]) == Conversion.expect_text(slugs[1]), "slugs differ").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

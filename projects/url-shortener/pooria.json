@@ -1,0 +1,7 @@
+{
+  "name": "url-shortener",
+  "version": "1.0.0",
+  "description": "POORIA Shortlinks",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

@@ -1,0 +1,131 @@
+# URL shortener tests: link creation rules, redirects, click analytics and
+# the browser dashboard.
+
+use Strings.
+use JSON.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/domain".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/links.db").
+domain.migrate(db).
+domain.seed(db).
+let web be app.build(db, "test-secret-value-0123456789abcdef", false).
+
+function credentials() as Text
+  return JSON.stringify({"email": "admin@example.com", "password": "PooriaDemo2026"}).
+end
+
+function api_token() as Text
+  let resp be http.post(web, "/api/v1/auth/login", credentials()).
+  let payload as Map[Any, Any] be Conversion.expect_map(http.json(resp)).
+  return values.text_of(values.map_of(payload, "data"), "token", "").
+end
+
+let s be testkit.suite("url-shortener").
+
+testkit.test(s, "the API issues a bearer token for valid credentials", function() as Void
+  let ok be http.post(web, "/api/v1/auth/login", credentials()).
+  testkit.equal_int(http.status(ok), 200, "login status").
+  testkit.truth(Strings.length(api_token()) > 100, "token looks like a JWS").
+  let bad be http.post(web, "/api/v1/auth/login", JSON.stringify({"email": "admin@example.com", "password": "nope"})).
+  testkit.equal_int(http.status(bad), 401, "bad password rejected").
+end).
+
+testkit.test(s, "the API refuses unauthenticated link creation", function() as Void
+  let resp be http.request(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/a"}), {"content-type": "application/json"}).
+  testkit.equal_int(http.status(resp), 401, "401 without a token").
+end).
+
+testkit.test(s, "a link can be created and resolves with a redirect", function() as Void
+  let create as Map[Any, Any] be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/very/long/path", "title": "Example", "code": "demo-code"}), api_token()).
+  testkit.equal_int(http.status(create), 201, "created").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(create)), "data").
+  testkit.equal_text(values.text_of(data, "code", ""), "demo-code", "custom code honoured").
+  let follow as Map[Any, Any] be http.get(web, "/demo-code").
+  testkit.equal_int(http.status(follow), 302, "redirect status").
+  testkit.equal_text(http.header(follow, "location"), "https://example.com/very/long/path", "target location").
+  testkit.equal_text(http.header(follow, "cache-control"), "no-store", "clicks are not cacheable").
+end).
+
+testkit.test(s, "clicks are recorded and aggregated per day and referrer", function() as Void
+  http.get(web, "/demo-code").
+  let with_ref as Map[Any, Any] be http.request(web, "GET", "/demo-code", "", {"referer": "https://news.example.com/post"}).
+  testkit.equal_int(http.status(with_ref), 302, "second click redirects").
+  let stats as Map[Any, Any] be http.with_auth(web, "GET", "/api/v1/links/demo-code", "", api_token()).
+  testkit.equal_int(http.status(stats), 200, "stats status").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(stats)), "data").
+  testkit.equal_int(values.int_of(data, "total_clicks", 0), 3, "three clicks counted (one from creation test, one plain, one with referrer)").
+  testkit.truth(len(values.list_of(data, "by_day")) >= 1, "day buckets present").
+  testkit.truth(len(values.list_of(data, "by_referrer")) >= 1, "referrer buckets present").
+end).
+
+testkit.test(s, "invalid targets and duplicate codes are rejected", function() as Void
+  let bad_url be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "javascript:alert(1)"}), api_token()).
+  testkit.equal_int(http.status(bad_url), 400, "javascript URL refused").
+  let duplicate be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/other", "code": "demo-code"}), api_token()).
+  testkit.equal_int(http.status(duplicate), 409, "conflict for a taken code").
+  let bad_code be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/x", "code": "AB"}), api_token()).
+  testkit.equal_int(http.status(bad_code), 400, "short code rejected").
+end).
+
+testkit.test(s, "generated codes are unique and use the safe alphabet", function() as Void
+  let seen as Map[Any, Any] be {}.
+  for i from 1 to 8 do
+    let resp as Map[Any, Any] be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/generated/" + to_text(i)}), api_token()).
+    let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(resp)), "data").
+    let code as Text be values.text_of(data, "code", "").
+    testkit.equal_bool(domain.valid_code(code), true, "generated code is valid: " + code).
+    set seen[code] to true.
+  end
+  testkit.equal_int(len(seen), 8, "all codes distinct").
+end).
+
+testkit.test(s, "disabling a link stops redirects but keeps the record", function() as Void
+  let create as Map[Any, Any] be http.with_auth(web, "POST", "/api/v1/links", JSON.stringify({"url": "https://example.com/retired", "code": "retired"}), api_token()). 
+  testkit.equal_int(http.status(create), 201, "created").
+  let disable as Map[Any, Any] be http.with_auth(web, "DELETE", "/api/v1/links/retired", "", api_token()).
+  testkit.equal_int(http.status(disable), 200, "disabled").
+  let follow as Map[Any, Any] be http.get(web, "/retired").
+  testkit.equal_int(http.status(follow), 410, "gone").
+  testkit.truth(len(domain.link_by_code(db, "retired")) > 0, "record retained").
+end).
+
+testkit.test(s, "an unknown code returns a 404 page", function() as Void
+  let resp be http.get(web, "/does-not-exist").
+  testkit.equal_int(http.status(resp), 404, "404").
+  testkit.contains(http.body(resp), "does not exist", "explains the miss").
+end).
+
+testkit.test(s, "the dashboard requires a session and lists links", function() as Void
+  let anonymous be http.get(web, "/dashboard").
+  testkit.equal_int(http.status(anonymous), 302, "redirect to login").
+  let cookie as Text be http.login_form(web, "admin@example.com", "PooriaDemo2026").
+  let page as Map[Any, Any] be http.browser_get(web, "/dashboard", cookie).
+  testkit.equal_int(http.status(page), 200, "dashboard").
+  testkit.contains(http.body(page), "demo-code", "seeded link listed").
+  let detail as Map[Any, Any] be http.browser_get(web, "/dashboard/demo-code", cookie).
+  testkit.equal_int(http.status(detail), 200, "link detail").
+  testkit.contains(http.body(detail), "By referrer", "analytics tables").
+end).
+
+testkit.test(s, "the OpenAPI document lists the link endpoints", function() as Void
+  let resp be http.get(web, "/openapi.json").
+  testkit.equal_int(http.status(resp), 200, "status").
+  let doc as Map[Any, Any] be Conversion.expect_map(http.json(resp)).
+  let paths as Map[Any, Any] be values.map_of(doc, "paths").
+  testkit.truth(Collections.has(paths, "/api/v1/links"), "collection path documented").
+  testkit.truth(Collections.has(paths, "/api/v1/links/{code}"), "item path documented").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

@@ -1,0 +1,21 @@
+# Linguist language definition for POORIA.
+#
+# This fragment is written to be merged into
+# https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml
+# It is NOT active today: see docs/linguist-submission.md.
+#
+# Notes that shape the entry:
+#   * `.por` is already taken by Portugol, so POORIA uses `.pooria`.
+#   * type: programming (compiled to bytecode and executed by the POORIA VM).
+#   * The TextMate scope `source.poria` matches the grammar shipped alongside
+#     this file; the language id is `pooria`.
+POORIA:
+  type: programming
+  color: "#1E90FF"
+  extensions:
+    - ".pooria"
+  tm_scope: source.poria
+  ace_mode: text
+  language_id: 1000001
+  aliases:
+    - pooria

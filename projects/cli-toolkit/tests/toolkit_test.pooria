@@ -1,0 +1,141 @@
+# Toolkit tests: the pure helpers and the command layer.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+use "../src/app".
+
+let s be testkit.suite("cli-toolkit").
+
+testkit.test(s, "sha256 matches the published test vectors", function() as Void
+  testkit.equal_text(app.sha256_of(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty string").
+  testkit.equal_text(app.sha256_of("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc").
+end).
+
+testkit.test(s, "hmac matches the RFC 2104 test vector", function() as Void
+  testkit.equal_text(app.hmac_of("Jefe", "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "known vector").
+end).
+
+testkit.test(s, "base64 round-trips ascii text", function() as Void
+  let encoded as Text be app.b64_encode("hello").
+  testkit.equal_text(encoded, "aGVsbG8=", "encode").
+  testkit.equal_text(app.b64_decode(encoded), "hello", "decode").
+end).
+
+testkit.test(s, "hex encoding is lowercase and reversible in length", function() as Void
+  testkit.equal_text(app.hex_of("AB"), "4142", "hex of AB").
+  testkit.equal_text(app.hex_of("hello"), "68656c6c6f", "hex of hello").
+end).
+
+testkit.test(s, "uuids are unique and shaped like v4", function() as Void
+  let seen as Map[Any, Any] be {}.
+  for i from 1 to 20 do
+    let id as Text be app.uuid4().
+    set seen[id] to true.
+    testkit.equal_int(Strings.length(id), 36, "36 characters").
+    testkit.equal_int(Strings.count(id, "-"), 4, "four dashes").
+  end
+  testkit.equal_int(len(seen), 20, "no collisions in 20 draws").
+end).
+
+testkit.test(s, "generated passwords satisfy the framework policy", function() as Void
+  # Generation is random, so a single sample can pass by luck: this checks
+  # every class over many draws, which is what caught a slice bug where the
+  # start and end indices were drawn independently.
+  let failures as Int be 0.
+  for i from 1 to 50 do
+    let secret as Text be app.strong_password(24).
+    let problems as List[Any] be validate.password_errors(secret).
+    if Strings.length(secret) != 24 then
+      set failures to failures + 1.
+    end
+    if len(problems) > 0 then
+      set failures to failures + 1.
+    end
+    let has_digit be false.
+    let has_lower be false.
+    let has_upper be false.
+    let has_symbol be false.
+    for ch in secret do
+      let c as Text be Conversion.expect_text(ch).
+      if c >= "0" and c <= "9" then
+        set has_digit to true.
+      end
+      if c >= "a" and c <= "z" then
+        set has_lower to true.
+      end
+      if c >= "A" and c <= "Z" then
+        set has_upper to true.
+      end
+      if Strings.contains("!@#%&*+-=", c) then
+        set has_symbol to true.
+      end
+    end
+    if not has_digit then
+      set failures to failures + 1.
+    end
+    if not has_lower then
+      set failures to failures + 1.
+    end
+    if not has_upper then
+      set failures to failures + 1.
+    end
+    if not has_symbol then
+      set failures to failures + 1.
+    end
+  end
+  testkit.equal_int(failures, 0, "50 generated passwords hit every class").
+end).
+
+testkit.test(s, "json pretty and minify round-trip", function() as Void
+  let source as Text be "{\"b\":2,\"a\":[1,2,3]}".
+  let pretty as Text be app.pretty_json(source).
+  testkit.truth(Strings.contains(pretty, "\n"), "pretty output has newlines").
+  let minified as Text be app.minify_json(pretty).
+  let parsed as Map[Any, Any] be Conversion.expect_map(JSON.parse(minified)).
+  testkit.equal_int(len(values.list_of(parsed, "a")), 3, "array survived the round trip").
+end).
+
+testkit.test(s, "csv2json maps headers to values", function() as Void
+  let out as Text be app.csv_to_json("name,city\nAda,London\nGrace,New York\n").
+  let rows as List[Any] be Conversion.expect_list(JSON.parse(out)).
+  testkit.equal_int(len(rows), 2, "two rows").
+  let first as Map[Any, Any] be Conversion.expect_map(rows[0]).
+  testkit.equal_text(values.text_of(first, "name", ""), "Ada", "first field").
+  testkit.equal_text(values.text_of(first, "city", ""), "London", "second field").
+end).
+
+testkit.test(s, "word counting handles lines and blank text", function() as Void
+  let counts as Map[Any, Any] be app.word_counts("one two\nthree").
+  testkit.equal_int(values.int_of(counts, "lines", 0), 2, "two lines").
+  testkit.equal_int(values.int_of(counts, "words", 0), 3, "three words").
+  testkit.equal_int(values.int_of(app.word_counts(""), "chars", -1), 0, "empty text").
+end).
+
+testkit.test(s, "sequences walk up and down with a step", function() as Void
+  testkit.equal_text(app.sequence_text(1, 5, 2), "1 3 5", "ascending").
+  testkit.equal_text(app.sequence_text(5, 1, -2), "5 3 1", "descending").
+end).
+
+testkit.test(s, "date arithmetic crosses month boundaries", function() as Void
+  testkit.equal_text(app.date_add("2026-01-31", 1), "2026-02-01", "january 31 + 1").
+  testkit.equal_text(app.date_add("2026-12-31", 1), "2027-01-01", "year boundary").
+end).
+
+testkit.test(s, "commands report usage errors and success", function() as Void
+  testkit.equal_int(app.run_line("hash abc"), 0, "hash ok").
+  testkit.equal_int(app.run_line("hash"), 2, "missing argument").
+  testkit.equal_int(app.run_line("json bogus '{}'"), 2, "unknown mode").
+  testkit.equal_int(app.run_line("json pretty '{oops}'"), 1, "invalid json").
+  testkit.equal_int(app.run_line("b64 encode hi"), 0, "b64 ok").
+  testkit.equal_int(app.run_line("seq --from 3 --to 1 --step -1"), 0, "seq ok").
+  testkit.equal_int(app.run_line("seq --step 0"), 2, "zero step refused").
+  testkit.equal_int(app.run_line("nonsense"), 2, "unknown command").
+  testkit.equal_int(app.run_line("help"), 0, "help").
+end).
+
+testkit.finish(s).

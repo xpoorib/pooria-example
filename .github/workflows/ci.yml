@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feature/**", "arena/**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  POORIA_REF: main
+
+jobs:
+  toolchain:
+    name: Build the POORIA toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the compiler
+        uses: actions/checkout@v5
+        with:
+          repository: xpoorib/pooria-language
+          ref: ${{ env.POORIA_REF }}
+          path: pooria-language
+
+      - name: Build por
+        run: |
+          make -C pooria-language -j"$(nproc)"
+          ./pooria-language/por version
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: por
+          path: pooria-language/por
+          retention-days: 3
+
+  check:
+    name: Type-check every module
+    needs: toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: por
+      - name: Make por executable
+        run: chmod +x por && sudo mv por /usr/local/bin/por
+      - name: por version
+        run: por version
+      - name: Check frameworks, projects and examples
+        run: ./tools/check-all.sh
+
+      - name: Confirm no placeholders or foreign-language sources
+        run: |
+          # Application logic must be POORIA: no .py/.js/.ts/.php/.java/.cs/.go/.rs sources.
+          stray=$(find frameworks projects examples -type f \
+            \( -name '*.py' -o -name '*.js' -o -name '*.ts' -o -name '*.php' \
+               -o -name '*.java' -o -name '*.cs' -o -name '*.go' -o -name '*.rs' \) || true)
+          if [ -n "$stray" ]; then
+            echo "application sources outside POORIA found:"; echo "$stray"; exit 1
+          fi
+          # No TODO/FIXME presented as finished work.
+          if grep -rn --include='*.pooria' -E '\b(TODO|FIXME|XXX)\b' frameworks projects examples; then
+            echo "placeholders found in POORIA sources"; exit 1
+          fi
+          echo "clean: POORIA-only application sources, no placeholders" 
+
+  suites:
+    name: Test suites (${{ matrix.project }})
+    needs: toolchain
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - rest-api
+          - cms
+          - blog
+          - url-shortener
+          - ecommerce
+          - authentication
+          - task-manager
+          - database-manager
+          - cli-toolkit
+          - forum
+          - file-manager
+          - analytics
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: por
+      - name: Make por executable
+        run: chmod +x por && sudo mv por /usr/local/bin/por
+      - name: Run the ${{ matrix.project }} suite
+        run: ./tests/run-all.sh ${{ matrix.project }}
+
+  examples:
+    name: Run the language examples
+    needs: toolchain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: por
+      - name: Make por executable
+        run: chmod +x por && sudo mv por /usr/local/bin/por
+      - name: Run examples
+        run: |
+          for f in examples/*.pooria; do
+            echo "== $f"
+            por run "$f" >/dev/null
+          done

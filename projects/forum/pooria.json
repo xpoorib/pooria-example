@@ -1,0 +1,7 @@
+{
+  "name": "forum",
+  "version": "1.0.0",
+  "description": "POORIA Forum",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

@@ -1,0 +1,358 @@
+# Routes for the CMS: a public site plus an /admin area protected by cookie
+# sessions, CSRF tokens and scopes.
+#
+# Every mutating route re-checks its scope even though the navigation only
+# shows permitted actions: authorisation belongs on the server, not in the
+# template.
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/query".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+use "domain".
+
+function nav_for(req as Request) as List[Any]
+  let items as List[Any] be [{"href": "/", "label": "Home"}].
+  if sessionauth.signed_in(req) then
+    Collections.push(items, {"href": "/admin", "label": "Admin"}).
+    Collections.push(items, {"href": "/admin/posts", "label": "Posts"}).
+    Collections.push(items, {"href": "/admin/categories", "label": "Categories"}).
+  else
+    Collections.push(items, {"href": "/login", "label": "Sign in"}).
+  end
+  return items.
+end
+
+function who_for(db as Db, req as Request) as Text
+  let subject as Text be sessionauth.subject(req).
+  if subject == "" then
+    return "guest".
+  end
+  let user as Map[Any, Any] be orm.get(db, "users", subject).
+  let name as Text be values.text_of(user, "name", "").
+  if name == "" then
+    return subject.
+  end
+  return name.
+end
+
+function render(db as Db, req as Request, title as Text, active as Text, content as Text) as Map[Any, Any]
+  let options as Map[Any, Any] be {
+    "title": title,
+    "site": "POORIA CMS",
+    "nav": nav_for(req),
+    "active": active,
+    "who": who_for(db, req),
+    "footer": "POORIA CMS - a content management system written in POORIA"
+  }.
+  return html.respond(options, content).
+end
+
+function render_flash(db as Db, req as Request, title as Text, active as Text, content as Text, message as Text, bad as Bool) as Map[Any, Any]
+  let options as Map[Any, Any] be {
+    "title": title,
+    "site": "POORIA CMS",
+    "nav": nav_for(req),
+    "active": active,
+    "who": who_for(db, req),
+    "flash": message,
+    "flash_bad": bad,
+    "footer": "POORIA CMS - a content management system written in POORIA"
+  }.
+  return html.respond(options, content).
+end
+
+function form_value(form as Map[Text, Text], name as Text) as Text
+  if Collections.has(form, name) then
+    return form[name].
+  end
+  return "".
+end
+
+function form_tags(form as Map[Text, Text]) as List[Any]
+  let raw as Text be form_value(form, "tags").
+  let tags as List[Any] be [].
+  for part in Strings.split(raw, ",") do
+    let tag as Text be Strings.trim(Conversion.expect_text(part)).
+    if tag != "" then
+      Collections.push(tags, tag).
+    end
+  end
+  return tags.
+end
+
+function post_form(req as Request, action as Text, post as Map[Any, Any], categories as List[Any], submit_label as Text) as Text
+  let tags_text as Text be "".
+  let tags as List[Any] be values.list_of(post, "tags").
+  let first be true.
+  for t in tags do
+    if first then
+      set tags_text to Conversion.expect_text(t).
+      set first to false.
+    else
+      set tags_text to tags_text + ", " + Conversion.expect_text(t).
+    end
+  end
+  return html.form(action, "post", sessionauth.csrf_field(req) + html.field("Title", html.input("title", "text", values.text_of(post, "title", ""), "A clear title")) + html.field("Slug (optional)", html.input("slug", "text", values.text_of(post, "slug", ""), "auto-generated from the title")) + html.field("Category", html.select("category", categories, values.text_of(post, "category", ""))) + html.field("Body", html.textarea("body", values.text_of(post, "body", ""), 10)) + html.field("Tags (comma separated)", html.input("tags", "text", tags_text, "language, design")) + html.field("Status", html.select("status", ["draft", "published"], values.text_of(post, "status", "draft"))) + html.button(submit_label)).
+end
+
+function post_rows(db as Db, posts as List[Any]) as List[Any]
+  let rows as List[Any] be [].
+  let sorted as List[Any] be query.sort_by(posts, "updated_at", true).
+  for p in sorted do
+    let post as Map[Any, Any] be Conversion.expect_map(p).
+    let id as Text be values.text_of(post, "id", "").
+    let actions as Text be html.link("/admin/posts/" + id + "/edit", "Edit").
+    Collections.push(rows, [
+      {"html": html.link("/posts/" + values.text_of(post, "slug", ""), values.text_of(post, "title", ""))},
+      values.text_of(post, "category", ""),
+      {"html": html.status_badge(values.text_of(post, "status", ""))},
+      html.date_human(values.text_of(post, "updated_at", "")),
+      {"html": actions}
+    ]).
+  end
+  return rows.
+end
+
+function build(db as Db, log as Bool) as Map[Any, Any]
+  let app as Map[Any, Any] be Web.app().
+  if log then
+    Web.middleware(app, api.logger_middleware()).
+  end
+  Web.middleware(app, sessionauth.middleware()).
+
+  Web.get(app, "/static/app.css", function(req as Request) as Map[Any, Any]
+    return Web.add_header(Web.response(200, html.css()), "content-type", "text/css; charset=utf-8").
+  end).
+
+  # ---- public site ------------------------------------------------------
+  Web.get(app, "/", function(req as Request) as Map[Any, Any]
+    let posts as List[Any] be query.sort_by(domain.public_posts(db), "published_at", true).
+    let rows as List[Any] be [].
+    for p in posts do
+      let post as Map[Any, Any] be Conversion.expect_map(p).
+      Collections.push(rows, [
+        {"html": html.link("/posts/" + values.text_of(post, "slug", ""), values.text_of(post, "title", ""))},
+        values.text_of(post, "category", ""),
+        html.date_human(values.text_of(post, "published_at", ""))
+      ]).
+    end
+    let categories as List[Any] be [].
+    for name in domain.category_names(db) do
+      let label as Text be Conversion.expect_text(name).
+      Collections.push(categories, [{"html": html.link("/category/" + values.slugify(label), label)}]).
+    end
+    let content as Text be html.h1("Latest posts", "Published content only - drafts are invisible here.") + html.table(["Post", "Category", "Published"], rows) + "<h2>Categories</h2>" + html.table(["Category"], categories).
+    return render(db, req, "Home", "Home", content).
+  end).
+
+  Web.get(app, "/posts/:slug", function(req as Request) as Map[Any, Any]
+    let post as Map[Any, Any] be domain.post_by_slug(db, req.params["slug"]).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    if values.text_of(post, "status", "") != "published" then
+      return Web.not_found().
+    end
+    let content as Text be html.h1(values.text_of(post, "title", ""), values.text_of(post, "category", "") + " · " + html.date_human(values.text_of(post, "published_at", ""))) + "<div class=\"card\">" + html.nl2br(values.text_of(post, "body", "")) + "</div>".
+    return render(db, req, values.text_of(post, "title", ""), "Home", content).
+  end).
+
+  Web.get(app, "/category/:slug", function(req as Request) as Map[Any, Any]
+    let wanted as Text be req.params["slug"].
+    let rows as List[Any] be [].
+    for p in domain.public_posts(db) do
+      let post as Map[Any, Any] be Conversion.expect_map(p).
+      if values.slugify(values.text_of(post, "category", "")) == wanted then
+        Collections.push(rows, [{"html": html.link("/posts/" + values.text_of(post, "slug", ""), values.text_of(post, "title", ""))}, values.text_of(post, "category", "")]).
+      end
+    end
+    let content as Text be html.h1("Category: " + wanted, "") + html.table(["Post", "Category"], rows).
+    return render(db, req, wanted, "Home", content).
+  end).
+
+  # ---- authentication --------------------------------------------------
+  sessionauth.install(app, "/admin",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return domain.authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return domain.scopes_for(roles).
+    end).
+
+  # ---- admin dashboard -------------------------------------------------
+  Web.get(app, "/admin", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:read").
+    let counts as Map[Any, Any] be domain.dashboard_counts(db).
+    let cards as Text be "<div class=\"grid\">" + html.card("Posts", to_text(values.int_of(counts, "posts", 0)), "all content") + html.card("Published", to_text(values.int_of(counts, "published", 0)), "visible publicly") + html.card("Drafts", to_text(values.int_of(counts, "drafts", 0)), "work in progress") + html.card("Revisions", to_text(values.int_of(counts, "revisions", 0)), "saved snapshots") + "</div>".
+    let content as Text be html.h1("Admin", "Signed in as " + who_for(db, req)) + cards + "<p>" + html.link("/admin/posts/new", "Write a new post") + "</p>".
+    return render(db, req, "Admin", "Admin", content).
+  end).
+
+  Web.get(app, "/admin/posts", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:read").
+    let posts as List[Any] be orm.all(db, "posts").
+    let marker as Text be Web.query_get(req, "saved", "").
+    let content as Text be html.h1("Posts", to_text(len(posts)) + " total") + html.table(["Title", "Category", "Status", "Updated", ""], post_rows(db, posts)) + "<p>" + html.link("/admin/posts/new", "New post") + "</p>".
+    return render_flash(db, req, "Posts", "Posts", content, marker, false).
+  end).
+
+  Web.get(app, "/admin/posts/new", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    let blank as Map[Any, Any] be {"status": "draft"}.
+    let content as Text be html.h1("New post", "") + post_form(req, "/admin/posts", blank, domain.category_names(db), "Create draft").
+    return render(db, req, "New post", "Posts", content).
+  end).
+
+  Web.post(app, "/admin/posts", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let attempt_body as Map[Any, Any] be {
+      "title": form_value(form, "title"),
+      "slug": form_value(form, "slug"),
+      "body": form_value(form, "body"),
+      "category": form_value(form, "category"),
+      "status": form_value(form, "status"),
+      "tags": form_tags(form)
+    }.
+    let checked as Map[Any, Any] be validate.check(attempt_body, domain.POST_SPEC, false).
+    if not values.bool_of(checked, "ok", false) then
+      let content as Text be html.flash(validate.first_error(checked), true) + html.h1("New post", "") + post_form(req, "/admin/posts", attempt_body, domain.category_names(db), "Create draft").
+      return render(db, req, "New post", "Posts", content).
+    end
+    let clean as Map[Any, Any] be values.map_of(checked, "values").
+    let slug as Text be domain.unique_slug(db, values.text_of(clean, "slug", values.text_of(clean, "title", "")), "").
+    set clean["slug"] to slug.
+    set clean["author"] to sessionauth.subject(req).
+    if values.text_of(clean, "status", "") == "published" then
+      if not sessionauth.has_scope(req, "cms:publish") then
+        raise "forbidden: publishing needs the cms:publish scope; save as a draft instead".
+      end
+      set clean["published_at"] to values.iso_now().
+    end
+    let saved as Map[Any, Any] be orm.put(db, "posts", clean).
+    return Web.redirect("/admin/posts/" + values.text_of(saved, "id", "") + "/edit?saved=created").
+  end).
+
+  Web.get(app, "/admin/posts/:id/edit", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    let post as Map[Any, Any] be orm.get(db, "posts", req.params["id"]).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    let revisions as List[Any] be domain.revisions_for(db, req.params["id"]).
+    let content as Text be html.h1("Edit: " + values.text_of(post, "title", ""), to_text(len(revisions)) + " saved revisions") + post_form(req, "/admin/posts/" + req.params["id"], post, domain.category_names(db), "Save changes") + "<h2>Publish</h2>" + html.form("/admin/posts/" + req.params["id"] + "/publish", "post", sessionauth.csrf_field(req) + html.button("Publish now")) + "<h2>Delete</h2>" + html.form("/admin/posts/" + req.params["id"] + "/delete", "post", sessionauth.csrf_field(req) + html.button_secondary("Delete this post")) + "<h2>Revision history</h2>" + revision_table(revisions).
+    let marker as Text be Web.query_get(req, "saved", "").
+    return render_flash(db, req, "Edit post", "Posts", content, marker, false).
+  end).
+
+  Web.post(app, "/admin/posts/:id", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    let id as Text be req.params["id"].
+    let post as Map[Any, Any] be orm.get(db, "posts", id).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let attempt_body as Map[Any, Any] be {
+      "title": form_value(form, "title"),
+      "slug": form_value(form, "slug"),
+      "body": form_value(form, "body"),
+      "category": form_value(form, "category"),
+      "status": form_value(form, "status"),
+      "tags": form_tags(form)
+    }.
+    let checked as Map[Any, Any] be validate.check(attempt_body, domain.POST_SPEC, false).
+    if not values.bool_of(checked, "ok", false) then
+      let content as Text be html.flash(validate.first_error(checked), true) + html.h1("Edit: " + values.text_of(post, "title", ""), "") + post_form(req, "/admin/posts/" + id, attempt_body, domain.category_names(db), "Save changes").
+      return render(db, req, "Edit post", "Posts", content).
+    end
+    let clean as Map[Any, Any] be values.map_of(checked, "values").
+    set clean["slug"] to domain.unique_slug(db, values.text_of(clean, "slug", values.text_of(clean, "title", "")), id).
+    if values.text_of(clean, "status", "") != values.text_of(post, "status", "") and values.text_of(clean, "status", "") == "published" then
+      if not sessionauth.has_scope(req, "cms:publish") then
+        raise "forbidden: publishing needs the cms:publish scope".
+      end
+      set clean["published_at"] to values.iso_now().
+    end
+    domain.save_revision(db, post, sessionauth.subject(req)).
+    orm.update(db, "posts", id, clean).
+    return Web.redirect("/admin/posts/" + id + "/edit?saved=1").
+  end).
+
+  Web.post(app, "/admin/posts/:id/publish", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:publish").
+    let id as Text be req.params["id"].
+    let post as Map[Any, Any] be orm.get(db, "posts", id).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    domain.save_revision(db, post, sessionauth.subject(req)).
+    orm.update(db, "posts", id, {"status": "published", "published_at": values.iso_now()}).
+    return Web.redirect("/admin/posts/" + id + "/edit?saved=published").
+  end).
+
+  Web.post(app, "/admin/posts/:id/delete", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    orm.remove(db, "posts", req.params["id"]).
+    return Web.redirect("/admin/posts?saved=deleted").
+  end).
+
+  # ---- categories ------------------------------------------------------
+  Web.get(app, "/admin/categories", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:read").
+    let rows as List[Any] be [].
+    for c in orm.all(db, "categories") do
+      let cat as Map[Any, Any] be Conversion.expect_map(c).
+      Collections.push(rows, [values.text_of(cat, "name", ""), values.text_of(cat, "description", "")]).
+    end
+    let form as Text be html.form("/admin/categories", "post", sessionauth.csrf_field(req) + html.field("Name", html.input("name", "text", "", "Engineering")) + html.field("Description", html.input("description", "text", "", "What belongs here")) + html.button("Add category")).
+    let content as Text be html.h1("Categories", to_text(len(rows)) + " defined") + html.table(["Name", "Description"], rows) + "<h2>Add a category</h2>" + form.
+    return render(db, req, "Categories", "Categories", content).
+  end).
+
+  Web.post(app, "/admin/categories", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "cms:write").
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let body as Map[Any, Any] be {"name": form_value(form, "name"), "description": form_value(form, "description")}.
+    let checked as Map[Any, Any] be validate.check(body, domain.CATEGORY_SPEC, false).
+    if not values.bool_of(checked, "ok", false) then
+      let content as Text be html.flash(validate.first_error(checked), true) + html.h1("Categories", "") + html.table(["Name"], []).
+      return render(db, req, "Categories", "Categories", content).
+    end
+    let clean as Map[Any, Any] be values.map_of(checked, "values").
+    if len(orm.find_by(db, "categories", "name", values.text_of(clean, "name", ""))) > 0 then
+      let content as Text be html.flash("That category already exists.", true) + html.h1("Categories", "").
+      return render(db, req, "Categories", "Categories", content).
+    end
+    orm.put(db, "categories", clean).
+    return Web.redirect("/admin/categories").
+  end).
+
+  return app.
+end
+
+function revision_table(revisions as List[Any]) as Text
+  let rows as List[Any] be [].
+  let sorted as List[Any] be query.sort_by(revisions, "saved_at", true).
+  for r in sorted do
+    let rev as Map[Any, Any] be Conversion.expect_map(r).
+    Collections.push(rows, [
+      html.date_human(values.text_of(rev, "saved_at", "")),
+      values.text_of(rev, "title", ""),
+      values.truncate(values.text_of(rev, "body", ""), 80),
+      values.text_of(rev, "editor", "")
+    ]).
+  end
+  return html.table(["Saved", "Title", "Body preview", "Editor"], rows).
+end

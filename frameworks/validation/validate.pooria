@@ -1,0 +1,254 @@
+# Declaration-driven validation for JSON request bodies and form input.
+#
+# A spec is a map of field name -> rule map:
+#
+#   {"title":   {"required": true, "type": "text", "min_len": 3, "max_len": 120},
+#    "price":   {"type": "int", "min": 0, "max": 100000000},
+#    "status":  {"type": "text", "one_of": ["draft", "published"]},
+#    "email":   {"type": "text", "email": true},
+#    "tags":    {"type": "list", "max_items": 8},
+#    "active":  {"type": "bool"}}
+#
+# Rules: required, type (text|int|num|bool|list|map), min_len, max_len,
+# min, max, one_of, email, slug, date, max_items, trim.
+#
+# check() never raises: it returns {"ok", "errors", "values"}, where
+# "values" contains only the fields the spec declares (unknown input is
+# dropped, which is what prevents mass-assignment of fields such as
+# "role" or "created_at"). require_valid() turns the first error into an
+# "API: " fault, which guard.errors()/API.errors() surface as HTTP 400.
+
+use Conversion.
+use Collections.
+use Strings.
+use "../core/values".
+
+let COMMON_PASSWORDS as List[Any] be [
+  "password", "password1", "12345678", "123456789", "qwertyui",
+  "letmein1", "iloveyou", "admin123", "welcome1", "changeme"
+].
+
+
+
+
+
+# Check one field. Returns an error message or "" when the value is fine.
+
+# Validate a body against a spec. When `partial` is true (PATCH
+# semantics), missing fields are not errors and only present fields are
+# returned in "values".
+
+# First error message of a check() result, "" when valid.
+
+# Validate or raise an "API: " fault with the first error.
+
+# Password policy used by every auth flow in this repository. Returns the
+# problems (empty list means acceptable).
+
+function is_email(text as Text) as Bool
+  let at as Int be Strings.find(text, "@").
+  if at < 1 or at == Strings.length(text) - 1 then
+    return false.
+  end
+  if Strings.contains(text, " ") then
+    return false.
+  end
+  let domain as Text be Strings.slice(text, at + 1, Strings.length(text)).
+  if not Strings.contains(domain, ".") then
+    return false.
+  end
+  if Strings.starts_with(domain, ".") or Strings.ends_with(domain, ".") then
+    return false.
+  end
+  return Strings.count(text, "@") == 1.
+end
+
+function is_slug(text as Text) as Bool
+  if text == "" or Strings.length(text) > 80 then
+    return false.
+  end
+  let first as Text be Strings.slice(text, 0, 1).
+  let ok_first as Bool be (first >= "a" and first <= "z") or (first >= "0" and first <= "9").
+  if not ok_first then
+    return false.
+  end
+  for ch in text do
+    let ok as Bool be (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-".
+    if not ok then
+      return false.
+    end
+  end
+  return true.
+end
+
+function is_date(text as Text) as Bool
+  if Strings.length(text) != 10 then
+    return false.
+  end
+  if Strings.slice(text, 4, 5) != "-" or Strings.slice(text, 7, 8) != "-" then
+    return false.
+  end
+  let parsed as Int be values.parse_iso(text, 0 - 1).
+  return parsed >= 0.
+end
+
+function type_name(value as Any) as Text
+  return type_of(value).
+end
+
+function password_errors(password as Text) as List[Any]
+  let problems as List[Any] be [].
+  if Strings.length(password) < 10 then
+    Collections.push(problems, "must be at least 10 characters").
+  end
+  if Strings.length(password) > 200 then
+    Collections.push(problems, "must be at most 200 characters").
+  end
+  if Collections.contains(COMMON_PASSWORDS, Strings.lower(password)) then
+    Collections.push(problems, "is too common").
+  end
+  let has_letter be false.
+  let has_digit be false.
+  for ch in password do
+    if (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") then
+      set has_letter to true.
+    end
+    if ch >= "0" and ch <= "9" then
+      set has_digit to true.
+    end
+  end
+  if not has_letter then
+    Collections.push(problems, "must contain a letter").
+  end
+  if not has_digit then
+    Collections.push(problems, "must contain a digit").
+  end
+  return problems.
+end
+
+function check_field(name as Text, value as Any, rules as Map[Any, Any]) as Text
+  let required as Bool be values.bool_of(rules, "required", false).
+  if value == nil then
+    if required then
+      return name + " is required".
+    end
+    return "".
+  end
+  let kind as Text be values.text_of(rules, "type", "").
+  let actual as Text be type_name(value).
+  if kind == "text" and actual != "Text" then
+    return name + " must be text".
+  end
+  if kind == "int" and actual != "Int" then
+    return name + " must be an integer".
+  end
+  if kind == "num" and actual != "Int" and actual != "Num" then
+    return name + " must be a number".
+  end
+  if kind == "bool" and actual != "Bool" then
+    return name + " must be true or false".
+  end
+  if kind == "list" and actual != "List" then
+    return name + " must be a list".
+  end
+  if kind == "map" and actual != "Map" then
+    return name + " must be an object".
+  end
+  if actual == "Text" then
+    let text as Text be Conversion.expect_text(value).
+    if text == "" and not required then
+      return "".
+    end
+    if values.bool_of(rules, "trim", false) then
+      set text to Strings.trim(text).
+    end
+    if values.int_of(rules, "min_len", 0) > 0 and Strings.length(text) < values.int_of(rules, "min_len", 0) then
+      return name + " must be at least " + to_text(values.int_of(rules, "min_len", 0)) + " characters".
+    end
+    if values.int_of(rules, "max_len", 0) > 0 and Strings.length(text) > values.int_of(rules, "max_len", 0) then
+      return name + " must be at most " + to_text(values.int_of(rules, "max_len", 0)) + " characters".
+    end
+    if values.bool_of(rules, "email", false) and not is_email(text) then
+      return name + " must be a valid email address".
+    end
+    if values.bool_of(rules, "slug", false) and not is_slug(text) then
+      return name + " must be a lowercase slug (a-z, 0-9, -)".
+    end
+    if values.bool_of(rules, "date", false) and not is_date(text) then
+      return name + " must be a date (YYYY-MM-DD)".
+    end
+    if Collections.has(rules, "one_of") then
+      let allowed as List[Any] be Conversion.expect_list(rules["one_of"]).
+      if not Collections.contains(allowed, text) then
+        return name + " must be one of: " + Strings.join(allowed, ", ").
+      end
+    end
+    if values.bool_of(rules, "password", false) then
+      let problems as List[Any] be password_errors(text).
+      if len(problems) > 0 then
+        return name + " " + Conversion.expect_text(problems[0]).
+      end
+    end
+  end
+  if actual == "Int" then
+    let n as Int be Conversion.expect_int(value).
+    if Collections.has(rules, "min") and n < values.int_of(rules, "min", 0) then
+      return name + " must be at least " + to_text(values.int_of(rules, "min", 0)).
+    end
+    if Collections.has(rules, "max") and n > values.int_of(rules, "max", 0) then
+      return name + " must be at most " + to_text(values.int_of(rules, "max", 0)).
+    end
+  end
+  if actual == "List" then
+    let items as List[Any] be Conversion.expect_list(value).
+    if values.int_of(rules, "max_items", 0) > 0 and len(items) > values.int_of(rules, "max_items", 0) then
+      return name + " may contain at most " + to_text(values.int_of(rules, "max_items", 0)) + " items".
+    end
+  end
+  return "".
+end
+
+function check(body as Map[Any, Any], spec as Map[Any, Any], partial as Bool) as Map[Any, Any]
+  let errors as Map[Any, Any] be {}.
+  let cleaned as Map[Any, Any] be {}.
+  for field in Collections.keys(spec) do
+    let name as Text be Conversion.expect_text(field).
+    let rules as Map[Any, Any] be Conversion.expect_map(spec[name]).
+    let present as Bool be Collections.has(body, name).
+    let value as Any be nil.
+    if present then
+      set value to body[name].
+    end
+    if not present and partial then
+      # leave it out entirely
+    else
+      let problem as Text be check_field(name, value, rules).
+      if problem != "" then
+        set errors[name] to problem.
+      else if present then
+        if type_of(value) == "Text" and values.bool_of(rules, "trim", false) then
+          set cleaned[name] to Strings.trim(Conversion.expect_text(value)).
+        else
+          set cleaned[name] to value.
+        end
+      end
+    end
+  end
+  return {"ok": len(errors) == 0, "errors": errors, "values": cleaned}.
+end
+
+function first_error(result as Map[Any, Any]) as Text
+  let errors as Map[Any, Any] be values.map_of(result, "errors").
+  for k in Collections.keys(errors) do
+    return Conversion.expect_text(errors[k]).
+  end
+  return "".
+end
+
+function require_valid(body as Map[Any, Any], spec as Map[Any, Any], partial as Bool) as Map[Any, Any]
+  let result as Map[Any, Any] be check(body, spec, partial).
+  if not values.bool_of(result, "ok", false) then
+    raise "API: " + first_error(result).
+  end
+  return values.map_of(result, "values").
+end

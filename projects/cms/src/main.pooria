@@ -1,0 +1,25 @@
+# Entry point for the POORIA CMS.
+#
+#   por run projects/cms/src/main.pooria
+#   open http://localhost:8081/       (public site)
+#   open http://localhost:8081/admin  (sign in: admin@example.com / PooriaDemo2026)
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "domain".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA CMS",
+  "port": 8081,
+  "db_path": "./data/cms.db"
+}).
+let db be bootstrap.open_db(cfg).
+let applied be domain.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if domain.seed(db) then
+  print("[seed] demo content installed; sign in as admin@example.com / PooriaDemo2026").
+end
+bootstrap.serve(app.build(db, true), cfg, "Public site: " + cfg.base_url + "/ | admin: " + cfg.base_url + "/admin").

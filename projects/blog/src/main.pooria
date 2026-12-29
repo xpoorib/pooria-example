@@ -1,0 +1,25 @@
+# Entry point for the POORIA blog.
+#
+#   por run projects/blog/src/main.pooria
+#   open http://localhost:8082/            public site + search
+#   open http://localhost:8082/moderate    moderator queue (moderator@example.com / PooriaDemo2026)
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "domain".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Notes (blog)",
+  "port": 8082,
+  "db_path": "./data/blog.db"
+}).
+let db be bootstrap.open_db(cfg).
+let applied be domain.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if domain.seed(db) then
+  print("[seed] demo posts installed; author@example.com / moderator@example.com (PooriaDemo2026)").
+end
+bootstrap.serve(app.build(db, cfg.base_url, true), cfg, "Blog: " + cfg.base_url + "/ | RSS: " + cfg.base_url + "/feed.xml").

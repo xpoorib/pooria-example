@@ -1,0 +1,25 @@
+# Entry point for the analytics service.
+#
+#   por run projects/analytics/src/main.pooria
+#   open http://localhost:8089/            dashboard (admin@example.com / PooriaDemo2026)
+#   curl -X POST localhost:8089/api/v1/events -H "authorization: Bearer $TOKEN" \
+#        -H 'content-type: application/json' -d '{"name":"visit","user":"u1"}'
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Analytics",
+  "port": 8089,
+  "db_path": "./data/analytics.db"
+}).
+let db be app.open_store(cfg.db_path).
+let applied be app.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if app.seed(db) then
+  print("[seed] seven days of demo events installed; admin@example.com / PooriaDemo2026").
+end
+bootstrap.serve(app.build(db, cfg.secret, true), cfg, "Dashboard: " + cfg.base_url + "/ | API docs: " + cfg.base_url + "/api/docs").

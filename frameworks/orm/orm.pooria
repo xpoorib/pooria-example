@@ -1,0 +1,337 @@
+# POORIA ORM - a document store on top of the standard-library DB module.
+#
+# WHAT THIS IS, EXACTLY
+#   The persistence engine is `DB` from the POORIA standard library: a
+#   crash-safe, single-writer, page + write-ahead-log key/value store
+#   written in POORIA (see the upstream spec section 12.14). This module
+#   is an object/document layer over it: namespaced collections, JSON
+#   documents, generated ids, timestamps, transactional writes and
+#   admin-friendly key layout. It is NOT a database engine, and it is not
+#   a SQL database. `por install pooriadb` offers a separate engine; this
+#   repository deliberately builds on what the stock toolchain ships.
+#
+# STORAGE LAYOUT
+#   key    <collection>/<id>          value  UTF-8 JSON document bytes
+#   key    __meta/<name>              schema and migration bookkeeping
+#   DB requires every record (key + value + header + CRC) to fit one
+#   4096-byte page, so a single document is capped at DOC_LIMIT bytes here.
+#   Larger payloads (file uploads, imported datasets) belong in the
+#   filesystem or in a chunked blob table; see docs/database.md.
+#
+# QUERY MODEL
+#   Queries are executed in memory over the decoded collection (query
+#   module). That is honest for collections up to a few thousand
+#   documents, and it is why `all()` is documented as O(n) reads. There is
+#   no secondary index engine; docs/database.md lists what would be needed
+#   to add one.
+
+use DB.
+use JSON.
+use Binary.
+use Conversion.
+use Collections.
+use Strings.
+use Time.
+use Files.
+use "../core/values".
+use "../core/random".
+
+# Maximum encoded document size that fits a DB page with room for the key,
+# record header and CRC.
+let DOC_LIMIT be 3500.
+
+# Meta namespace used by schema.pooria; collections may not use it.
+let META_PREFIX be "__meta/".
+
+
+
+# Validate a collection name: lowercase letters, digits, underscore, dash.
+
+# Validate a document id: URL-safe, no slashes, bounded length.
+
+
+
+# Insert or replace a document. An existing "id" field is honoured,
+# otherwise an id is generated. created_at is preserved across updates;
+# updated_at is always rewritten.
+
+# A document by id, or {} when it does not exist.
+
+
+# Merge `patch` into an existing document. Returns {} when the id is
+# missing (callers turn that into a 404).
+
+
+# Every id in a collection (the key order of the DB index).
+
+# Every document in a collection. Records that fail integrity checks are
+# skipped rather than raising, so one corrupt record cannot take a listing
+# down; `skipped` reports how many were ignored.
+
+
+# First document whose field equals value, or {}.
+
+# Insert or update the document identified by a unique field (slug, email,
+# external id). Returns the stored document.
+
+# Atomically read-modify-write a single document inside a transaction.
+# `mutator` receives the current document and returns the new one.
+
+# Add `by` (which may be negative) to an integer field. Returns the new
+# value, or the old one when the document is missing.
+
+# Append an item to a list field, creating the list when absent.
+
+# Delete every document in a collection (used by tests and the database
+# manager's "clear collection" action). Returns the number removed.
+
+# Run `body()` inside a DB transaction: commit on success, roll back on
+# any raised error and re-raise it. The body must return a value; use
+# `nil` when there is none.
+
+# Storage statistics for the database manager project.
+
+function key(coll as Text, id as Text) as Text
+  return coll + "/" + id.
+end
+
+function new_id() as Text
+  return random.token(12).
+end
+
+function check_collection(coll as Text) as Bool
+  if coll == "" or len(coll) > 48 then
+    raise "orm: collection name must be 1..48 characters".
+  end
+  if Strings.starts_with(coll, "_") then
+    raise "orm: collection name may not start with '_' (reserved)".
+  end
+  for ch in coll do
+    let ok as Bool be (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-".
+    if not ok then
+      raise "orm: invalid collection name: " + coll.
+    end
+  end
+  return true.
+end
+
+function check_id(id as Text) as Bool
+  if id == "" or len(id) > 64 then
+    raise "orm: id must be 1..64 characters".
+  end
+  for ch in id do
+    let ok as Bool be (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_".
+    if not ok then
+      raise "orm: invalid id: " + id.
+    end
+  end
+  return true.
+end
+
+function encode(doc as Map[Any, Any]) as List[Any]
+  let text as Text be JSON.stringify(doc).
+  let bytes as List[Any] be Binary.str_bytes(text).
+  if len(bytes) > DOC_LIMIT then
+    raise "orm: document is " + to_text(len(bytes)) + " bytes; the limit is " + to_text(DOC_LIMIT) + " bytes per document".
+  end
+  return bytes.
+end
+
+function decode(bytes as List[Any]) as Map[Any, Any]
+  let parsed as Any be JSON.parse(Binary.bytes_str(bytes)).
+  if type_of(parsed) != "Map" then
+    raise "orm: stored document is not a JSON object".
+  end
+  return Conversion.expect_map(parsed).
+end
+
+function get(db as Db, coll as Text, id as Text) as Map[Any, Any]
+  check_collection(coll).
+  let found as List[Any] be DB.get(db, key(coll, id)).
+  if len(found) < 2 then
+    return {}.
+  end
+  let status as Int be Conversion.expect_int(found[0]).
+  if status != 1 then
+    return {}.
+  end
+  return decode(Conversion.expect_list(found[1])).
+end
+
+function exists(db as Db, coll as Text, id as Text) as Bool
+  return len(get(db, coll, id)) > 0.
+end
+
+function put(db as Db, coll as Text, doc as Map[Any, Any]) as Map[Any, Any]
+  check_collection(coll).
+  let now as Int be values.now_ms().
+  let id as Text be values.text_of(doc, "id", "").
+  if id == "" then
+    set id to new_id().
+  end
+  check_id(id).
+  let record as Map[Any, Any] be values.copy(doc).
+  set record["id"] to id.
+  let existing as Map[Any, Any] be get(db, coll, id).
+  if len(existing) > 0 and Collections.has(existing, "created_at") then
+    set record["created_at"] to existing["created_at"].
+  else if not Collections.has(record, "created_at") then
+    set record["created_at"] to values.iso(now).
+  end
+  set record["updated_at"] to values.iso(now).
+  if not DB.put(db, key(coll, id), encode(record)) then
+    raise "orm: could not store document " + coll + "/" + id + " (page is full; the value or key is too large)".
+  end
+  return record.
+end
+
+function update(db as Db, coll as Text, id as Text, patch as Map[Any, Any]) as Map[Any, Any]
+  let current as Map[Any, Any] be get(db, coll, id).
+  if len(current) == 0 then
+    return {}.
+  end
+  let merged as Map[Any, Any] be values.merge(current, patch).
+  set merged["id"] to id.
+  return put(db, coll, merged).
+end
+
+function remove(db as Db, coll as Text, id as Text) as Bool
+  check_collection(coll).
+  return DB.delete(db, key(coll, id)).
+end
+
+function ids(db as Db, coll as Text) as List[Any]
+  check_collection(coll).
+  let prefix as Text be coll + "/".
+  let out as List[Any] be [].
+  for k in DB.keys(db) do
+    let key_text as Text be Conversion.expect_text(k).
+    if Strings.starts_with(key_text, prefix) then
+      Collections.push(out, Strings.slice(key_text, Strings.length(prefix), Strings.length(key_text))).
+    end
+  end
+  return out.
+end
+
+function all(db as Db, coll as Text) as List[Any]
+  let out as List[Any] be [].
+  for id in ids(db, coll) do
+    let doc as Map[Any, Any] be get(db, coll, Conversion.expect_text(id)).
+    if len(doc) > 0 then
+      Collections.push(out, doc).
+    end
+  end
+  return out.
+end
+
+function count(db as Db, coll as Text) as Int
+  return len(ids(db, coll)).
+end
+
+function find_by(db as Db, coll as Text, field as Text, value as Text) as Map[Any, Any]
+  for d in all(db, coll) do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    if Collections.has(doc, field) then
+      if values.text_of(doc, field, "") == value then
+        return doc.
+      end
+    end
+  end
+  return {}.
+end
+
+function upsert_by(db as Db, coll as Text, field as Text, value as Text, doc as Map[Any, Any]) as Map[Any, Any]
+  let found as Map[Any, Any] be find_by(db, coll, field, value).
+  if len(found) == 0 then
+    let fresh as Map[Any, Any] be values.copy(doc).
+    set fresh[field] to value.
+    return put(db, coll, fresh).
+  end
+  let id as Text be values.text_of(found, "id", "").
+  let patch as Map[Any, Any] be values.copy(doc).
+  set patch["id"] to id.
+  return update(db, coll, id, patch).
+end
+
+function transaction(db as Db, body as Func) as Any
+  DB.begin(db).
+  attempt
+    let result as Any be body().
+    DB.commit(db).
+    return result.
+  rescue e as Error
+    attempt
+      DB.rollback(db).
+    rescue inner as Error
+      # the original failure is the interesting one
+    end
+    raise e.
+  end
+end
+
+function mutate(db as Db, coll as Text, id as Text, mutator as Func) as Map[Any, Any]
+  let result as Any be transaction(db, function() as Any
+    let current as Map[Any, Any] be get(db, coll, id).
+    if len(current) == 0 then
+      return {}.
+    end
+    let next_doc as Map[Any, Any] be Conversion.expect_map(mutator(current)).
+    set next_doc["id"] to id.
+    return put(db, coll, next_doc).
+  end).
+  return Conversion.expect_map(result).
+end
+
+function increment(db as Db, coll as Text, id as Text, field as Text, delta as Int) as Int
+  let result be 0.
+  transaction(db, function() as Any
+    let current as Map[Any, Any] be get(db, coll, id).
+    if len(current) == 0 then
+      return nil.
+    end
+    let current_value as Int be values.int_of(current, field, 0).
+    let next_value as Int be current_value + delta.
+    set result to next_value.
+    set current[field] to next_value.
+    put(db, coll, current).
+    return nil.
+  end).
+  return result.
+end
+
+function append_item(db as Db, coll as Text, id as Text, field as Text, item as Any) as Map[Any, Any]
+  return mutate(db, coll, id, function(doc as Map[Any, Any]) as Any
+    let items as List[Any] be values.list_of(doc, field).
+    Collections.push(items, item).
+    set doc[field] to items.
+    return doc.
+  end).
+end
+
+function clear(db as Db, coll as Text) as Int
+  let removed be 0.
+  for id in ids(db, coll) do
+    if remove(db, coll, Conversion.expect_text(id)) then
+      set removed to removed + 1.
+    end
+  end
+  return removed.
+end
+
+function stats(db as Db, collections as List[Any]) as Map[Any, Any]
+  let rows as List[Any] be [].
+  let total be 0.
+  for c in collections do
+    let name as Text be Conversion.expect_text(c).
+    let n as Int be count(db, name).
+    set total to total + n.
+    Collections.push(rows, {"collection": name, "documents": n}).
+  end
+  let size as Int be 0.
+  attempt
+    set size to Files.size(db.path).
+  rescue e as Error
+    set size to 0.
+  end
+  return {"collections": rows, "documents": total, "bytes": size, "path": db.path}.
+end

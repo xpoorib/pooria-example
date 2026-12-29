@@ -1,0 +1,158 @@
+# Authentication service tests: registration rules, lockout, refresh token
+# rotation, revocation and the admin scope boundary.
+
+use Strings.
+use JSON.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/auth.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, "test-secret-0123456789abcdefghij", false).
+
+function login_body(email as Text, secret_text as Text) as Text
+  return JSON.stringify({"email": email, "password": secret_text}).
+end
+
+function tokens_for(email as Text, secret_text as Text) as Map[Any, Any]
+  let resp be http.post(web, "/api/v1/login", login_body(email, secret_text)).
+  return values.map_of(Conversion.expect_map(http.json(resp)), "data").
+end
+
+function bearer(access as Text) as Map[Text, Text]
+  return {"authorization": "Bearer " + access, "content-type": "application/json"}.
+end
+
+let s be testkit.suite("authentication").
+
+testkit.test(s, "a new account can be registered and logs in", function() as Void
+  let created be http.post(web, "/api/v1/register", JSON.stringify({"email": "new@example.com", "name": "New Person", "password": "correct-horse-9"})).
+  testkit.equal_int(http.status(created), 201, "created").
+  let user as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(created)), "data").
+  testkit.equal_text(values.text_of(user, "email", ""), "new@example.com", "email stored").
+  let tokens as Map[Any, Any] be tokens_for("new@example.com", "correct-horse-9").
+  testkit.truth(Strings.length(values.text_of(tokens, "access_token", "")) > 100, "access token issued").
+  testkit.truth(Strings.length(values.text_of(tokens, "refresh_token", "")) > 20, "refresh token issued").
+end).
+
+testkit.test(s, "duplicate emails and weak passwords are refused", function() as Void
+  let duplicate be http.post(web, "/api/v1/register", JSON.stringify({"email": "member@example.com", "name": "Clone", "password": "correct-horse-9"})).
+  testkit.equal_int(http.status(duplicate), 409, "conflict").
+  let weak be http.post(web, "/api/v1/register", JSON.stringify({"email": "weak@example.com", "name": "Weak", "password": "short"})).
+  testkit.equal_int(http.status(weak), 400, "weak password rejected").
+end).
+
+testkit.test(s, "wrong passwords count towards a lockout", function() as Void
+  for i from 1 to 4 do
+    let resp be http.post(web, "/api/v1/login", login_body("member@example.com", "definitely-wrong")).
+    testkit.equal_int(http.status(resp), 401, "attempt " + to_text(i) + " rejected").
+  end
+  # the fifth failure crosses the threshold and locks the account
+  let fifth as Map[Any, Any] be http.post(web, "/api/v1/login", login_body("member@example.com", "definitely-wrong")).
+  testkit.equal_int(http.status(fifth), 423, "fifth failure locks the account").
+  let locked as Map[Any, Any] be http.post(web, "/api/v1/login", login_body("member@example.com", "PooriaDemo2026")).
+  testkit.equal_int(http.status(locked), 423, "account locked even for the right password").
+  testkit.contains(http.body(locked), "account_locked", "error code").
+  # an admin can clear the lock so the rest of the suite can use the account
+  let admin as Map[Any, Any] be tokens_for("admin@example.com", "PooriaDemo2026").
+  let member as Map[Any, Any] be orm.find_by(db, "users", "email", "member@example.com").
+  let unlocked be http.request(web, "POST", "/api/v1/admin/users/" + values.text_of(member, "id", "") + "/lock", JSON.stringify({"lock": false}), bearer(values.text_of(admin, "access_token", ""))).
+  testkit.equal_int(http.status(unlocked), 200, "admin unlock").
+  let after be http.post(web, "/api/v1/login", login_body("member@example.com", "PooriaDemo2026")).
+  testkit.equal_int(http.status(after), 200, "account usable again").
+end).
+
+testkit.test(s, "the access token identifies the caller and its scopes", function() as Void
+  let tokens as Map[Any, Any] be tokens_for("member@example.com", "PooriaDemo2026").
+  let me as Map[Any, Any] be http.request(web, "GET", "/api/v1/me", "", bearer(values.text_of(tokens, "access_token", ""))).
+  testkit.equal_int(http.status(me), 200, "me").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(me)), "data").
+  testkit.equal_text(values.text_of(data, "email", ""), "member@example.com", "email").
+  testkit.contains(http.body(me), "auth:user", "member scope present").
+  let anonymous be http.get(web, "/api/v1/me").
+  testkit.equal_int(http.status(anonymous), 401, "no token, no answer").
+end).
+
+testkit.test(s, "refresh tokens rotate and cannot be replayed", function() as Void
+  let first as Map[Any, Any] be tokens_for("member@example.com", "PooriaDemo2026").
+  let old_refresh as Text be values.text_of(first, "refresh_token", "").
+  let rotated be http.post(web, "/api/v1/refresh", JSON.stringify({"refresh_token": old_refresh})).
+  testkit.equal_int(http.status(rotated), 200, "rotation succeeds").
+  let second as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(rotated)), "data").
+  testkit.falsity(values.text_of(second, "refresh_token", "") == old_refresh, "a new refresh token was issued").
+  let replay be http.post(web, "/api/v1/refresh", JSON.stringify({"refresh_token": old_refresh})).
+  testkit.equal_int(http.status(replay), 401, "replay refused").
+  let good be http.post(web, "/api/v1/refresh", JSON.stringify({"refresh_token": values.text_of(second, "refresh_token", "")})).
+  testkit.equal_int(http.status(good), 200, "the newest token still works").
+end).
+
+testkit.test(s, "logout revokes the presented refresh token", function() as Void
+  let tokens as Map[Any, Any] be tokens_for("member@example.com", "PooriaDemo2026").
+  let refresh as Text be values.text_of(tokens, "refresh_token", "").
+  let access as Text be values.text_of(tokens, "access_token", "").
+  let out be http.request(web, "POST", "/api/v1/logout", JSON.stringify({"refresh_token": refresh}), bearer(access)).
+  testkit.equal_int(http.status(out), 200, "logout ok").
+  let replay be http.post(web, "/api/v1/refresh", JSON.stringify({"refresh_token": refresh})).
+  testkit.equal_int(http.status(replay), 401, "revoked token refused").
+end).
+
+testkit.test(s, "changing the password revokes every session", function() as Void
+  let tokens as Map[Any, Any] be tokens_for("new@example.com", "correct-horse-9").
+  let access as Text be values.text_of(tokens, "access_token", "").
+  let resp be http.request(web, "POST", "/api/v1/password", JSON.stringify({"current_password": "correct-horse-9", "new_password": "another-good-one-7"}), bearer(access)).
+  testkit.equal_int(http.status(resp), 200, "password changed").
+  let old be http.post(web, "/api/v1/login", login_body("new@example.com", "correct-horse-9")).
+  testkit.equal_int(http.status(old), 401, "old password rejected").
+  let fresh be http.post(web, "/api/v1/login", login_body("new@example.com", "another-good-one-7")).
+  testkit.equal_int(http.status(fresh), 200, "new password accepted").
+  let refresh as Text be values.text_of(tokens, "refresh_token", "").
+  let replay be http.post(web, "/api/v1/refresh", JSON.stringify({"refresh_token": refresh})).
+  testkit.equal_int(http.status(replay), 401, "pre-change refresh token revoked").
+end).
+
+testkit.test(s, "only admins can list accounts", function() as Void
+  let member as Map[Any, Any] be tokens_for("member@example.com", "PooriaDemo2026").
+  let denied be http.request(web, "GET", "/api/v1/admin/users", "", bearer(values.text_of(member, "access_token", ""))).
+  testkit.equal_int(http.status(denied), 403, "member forbidden").
+  let admin as Map[Any, Any] be tokens_for("admin@example.com", "PooriaDemo2026").
+  let allowed be http.request(web, "GET", "/api/v1/admin/users", "", bearer(values.text_of(admin, "access_token", ""))).
+  testkit.equal_int(http.status(allowed), 200, "admin allowed").
+  testkit.contains(http.body(allowed), "admin@example.com", "accounts listed").
+end).
+
+testkit.test(s, "security events are audited", function() as Void
+  let admin as Map[Any, Any] be tokens_for("admin@example.com", "PooriaDemo2026").
+  let resp be http.request(web, "GET", "/api/v1/admin/audit?per_page=50", "", bearer(values.text_of(admin, "access_token", ""))).
+  testkit.equal_int(http.status(resp), 200, "audit readable").
+  testkit.contains(http.body(resp), "lockout", "lockout recorded").
+  testkit.contains(http.body(resp), "password_change", "password change recorded").
+end).
+
+testkit.test(s, "sessions endpoint lists live refresh sessions", function() as Void
+  let tokens as Map[Any, Any] be tokens_for("member@example.com", "PooriaDemo2026").
+  let resp be http.request(web, "GET", "/api/v1/sessions", "", bearer(values.text_of(tokens, "access_token", ""))).
+  testkit.equal_int(http.status(resp), 200, "sessions listed").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(resp)), "data").
+  testkit.truth(values.int_of(data, "count", 0) >= 1, "at least the current session").
+end).
+
+testkit.test(s, "the OpenAPI document is complete enough to browse", function() as Void
+  let resp be http.get(web, "/openapi.json").
+  let doc as Map[Any, Any] be Conversion.expect_map(http.json(resp)).
+  let paths as Map[Any, Any] be values.map_of(doc, "paths").
+  testkit.truth(Collections.has(paths, "/api/v1/refresh"), "refresh documented").
+  testkit.truth(Collections.has(paths, "/api/v1/admin/users/{id}/lock"), "templated admin path documented").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

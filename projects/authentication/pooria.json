@@ -1,0 +1,7 @@
+{
+  "name": "authentication",
+  "version": "1.0.0",
+  "description": "POORIA Identity",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

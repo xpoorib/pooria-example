@@ -1,0 +1,374 @@
+# Database manager: a browser console for a POORIA DB store.
+#
+# It opens a target database, browses collections, shows per-collection
+# counts, lets an operator create, edit and delete documents as JSON, runs
+# the integrity check, and exports or restores a whole store as one JSON file.
+# Every write goes through parse + validation, so a malformed paste is
+# rejected before it can corrupt a record.
+
+use Web.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/query".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+
+
+
+
+
+
+
+# Collections present in the store, with document counts.
+
+
+# Export every collection as one JSON document (a logical backup).
+
+# Restore from an export. Returns {inserted: Int, skipped: Int, errors: List}.
+# Documents keep their ids when the export carried them, so restoring twice
+# overwrites instead of duplicating.
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["db:read", "db:write"]
+}.
+
+let COLLECTIONS as List[Any] be ["customers", "invoices", "notes"].
+
+function open_store(path as Text) as Db
+  return DB.open(path).
+end
+
+function close_store(db as Db) as Void
+  DB.close(db).
+end
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+function inventory(db as Db) as List[Any]
+  let rows as List[Any] be [].
+  for name in COLLECTIONS do
+    let coll as Text be Conversion.expect_text(name).
+    Collections.push(rows, {"collection": coll, "count": orm.count(db, coll)}).
+  end
+  return rows.
+end
+
+function documents(db as Db, coll as Text) as List[Any]
+  return orm.all(db, coll).
+end
+
+function export_all(db as Db) as Map[Any, Any]
+  let out as Map[Any, Any] be {}.
+  for name in COLLECTIONS do
+    let coll as Text be Conversion.expect_text(name).
+    set out[coll] to orm.all(db, coll).
+  end
+  return out.
+end
+
+function import_all(db as Db, payload as Map[Any, Any]) as Map[Any, Any]
+  let inserted be 0.
+  let skipped be 0.
+  let errors as List[Any] be [].
+  for name in COLLECTIONS do
+    let coll as Text be Conversion.expect_text(name).
+    if Collections.has(payload, coll) then
+      let docs as List[Any] be values.list_of(payload, coll).
+      for d in docs do
+        let doc as Map[Any, Any] be Conversion.expect_map(d).
+        if Collections.has(doc, "id") then
+          attempt
+            orm.put(db, coll, doc).
+            set inserted to inserted + 1.
+          rescue e as Error
+            set skipped to skipped + 1.
+            Collections.push(errors, coll + ": " + e.message).
+          end
+        else
+          set skipped to skipped + 1.
+          Collections.push(errors, coll + ": document without an id").
+        end
+      end
+    end
+  end
+  return {"inserted": inserted, "skipped": skipped, "errors": errors}.
+end
+
+function integrity(db as Db) as List[Any]
+  return DB.integrity(db).
+end
+
+function nav_for(req as Request) as List[Any]
+  let items as List[Any] be [{"href": "/", "label": "Collections"}, {"href": "/export", "label": "Backup"}].
+  Collections.push(items, {"href": "/integrity", "label": "Integrity"}).
+  if sessionauth.signed_in(req) then
+    Collections.push(items, {"href": "/logout", "label": "Sign out"}).
+  else
+    Collections.push(items, {"href": "/login", "label": "Sign in"}).
+  end
+  return items.
+end
+
+function render(req as Request, title as Text, content as Text) as Map[Any, Any]
+  return html.respond({
+    "title": title,
+    "site": "POORIA DB console",
+    "nav": nav_for(req),
+    "active": title,
+    "who": "operator",
+    "footer": "A database console written in POORIA"
+  }, content).
+end
+
+function form_get(form as Map[Text, Text], name as Text) as Text
+  if Collections.has(form, name) then
+    return form[name].
+  end
+  return "".
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-console-schema", "up": function() as Void
+      schema.define(db, "users", {"email": {"type": "text"}, "name": {"type": "text"}}).
+      schema.define(db, "customers", {"name": {"type": "text"}, "email": {"type": "text"}}).
+      schema.define(db, "invoices", {"reference": {"type": "text"}, "customer": {"type": "text"}}).
+      schema.define(db, "notes", {"title": {"type": "text"}}).
+    end}
+  ]).
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  orm.put(db, "users", {
+    "email": "operator@example.com",
+    "name": "Op Operator",
+    "roles": ["admin"],
+    "password_hash": password.hash_with("PooriaDemo2026", 16)
+  }).
+  return true.
+end
+
+function seed_data(db as Db) as Bool
+  if orm.count(db, "customers") > 0 then
+    return false.
+  end
+  orm.put(db, "customers", {"name": "Ada Lovelace", "email": "ada@example.com", "plan": "pro"}).
+  orm.put(db, "customers", {"name": "Grace Hopper", "email": "grace@example.com", "plan": "team"}).
+  orm.put(db, "invoices", {"reference": "INV-1001", "customer": "Ada Lovelace", "total": 24000, "status": "paid"}).
+  orm.put(db, "invoices", {"reference": "INV-1002", "customer": "Grace Hopper", "total": 96000, "status": "open"}).
+  orm.put(db, "notes", {"title": "Page format v1", "body": "4096-byte pages, CRC32 per page, 8-byte record header."}).
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let users as Bool be seed_users(db).
+  let data as Bool be seed_data(db).
+  return users or data.
+end
+
+function build(db as Db, log as Bool) as Map[Any, Any]
+  let app as Map[Any, Any] be Web.app().
+  if log then
+    Web.middleware(app, function(req as Request, next as Func) as Map[Any, Any]
+      let started as Int be values.now_ms().
+      let resp as Map[Any, Any] be Conversion.expect_map(next(req)).
+      print(req.method + " " + req.path + " -> " + to_text(values.int_of(resp, "status", 0)) + " (" + to_text(values.now_ms() - started) + " ms)").
+      return resp.
+    end).
+  end
+  Web.middleware(app, sessionauth.middleware()).
+
+  Web.get(app, "/", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let rows as List[Any] be [].
+    for row in inventory(db) do
+      let entry as Map[Any, Any] be Conversion.expect_map(row).
+      Collections.push(rows, [
+        {"html": html.link("/c/" + values.text_of(entry, "collection", ""), values.text_of(entry, "collection", ""))},
+        to_text(values.int_of(entry, "count", 0))
+      ]).
+    end
+    let content as Text be html.h1("Collections", "browse, edit and back up a POORIA DB store") + html.table(["Collection", "Documents"], rows).
+    return render(req, "Collections", content).
+  end).
+
+  Web.get(app, "/c/:coll", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let coll as Text be req.params["coll"].
+    if not Collections.contains(COLLECTIONS, coll) then
+      return Web.not_found().
+    end
+    let docs as List[Any] be documents(db, coll).
+    let q as Text be Web.query_get(req, "q", "").
+    if q != "" then
+      set docs to query.search(docs, ["name", "customer", "title", "note"], q).
+    end
+    let rows as List[Any] be [].
+    for d in docs do
+      let doc as Map[Any, Any] be Conversion.expect_map(d).
+      let id as Text be values.text_of(doc, "id", "").
+      Collections.push(rows, [
+        {"html": html.link("/c/" + coll + "/" + id, id)},
+        {"html": "<span class=\"mono\">" + html.escape(values.truncate(JSON.stringify(doc), 120)) + "</span>"}
+      ]).
+    end
+    let token as Text be sessionauth.csrf_field(req).
+    let editor as Text be html.form("/c/" + coll, "post", token + html.field("New document (JSON)", html.textarea("json", "{\n  \"name\": \"Ada\"\n}", 6)) + html.button("Insert")).
+    let content as Text be html.h1(coll, to_text(len(docs)) + " documents") + html.table(["Id", "Content"], rows) + "<h2>Insert</h2>" + editor.
+    return render(req, coll, content).
+  end).
+
+  Web.post(app, "/c/:coll", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:write").
+    let coll as Text be req.params["coll"].
+    if not Collections.contains(COLLECTIONS, coll) then
+      return Web.not_found().
+    end
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let raw as Text be form_get(form, "json").
+    let problem as Text be "".
+    attempt
+      let doc as Map[Any, Any] be Conversion.expect_map(JSON.parse(raw)).
+      orm.put(db, coll, doc).
+    rescue e as Error
+      set problem to e.message.
+    end
+    if problem != "" then
+      let content as Text be html.flash("Insert failed: " + problem, true) + html.h1(coll, "") + "<p><a href=\"/c/" + coll + "\">Back</a></p>".
+      return render(req, coll, content).
+    end
+    return Web.redirect("/c/" + coll).
+  end).
+
+  Web.get(app, "/c/:coll/:id", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let coll as Text be req.params["coll"].
+    if not Collections.contains(COLLECTIONS, coll) then
+      return Web.not_found().
+    end
+    let doc as Map[Any, Any] be orm.get(db, coll, req.params["id"]).
+    if len(doc) == 0 then
+      return Web.not_found().
+    end
+    let token as Text be sessionauth.csrf_field(req).
+    let form as Text be html.form("/c/" + coll + "/" + req.params["id"], "post", token + html.field("Document (JSON)", html.textarea("json", JSON.stringify_pretty(doc), 12)) + html.button("Save")) + html.form("/c/" + coll + "/" + req.params["id"] + "/delete", "post", token + html.button_secondary("Delete document")).
+    let content as Text be html.h1(coll + " / " + req.params["id"], "") + form.
+    return render(req, coll, content).
+  end).
+
+  Web.post(app, "/c/:coll/:id", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:write").
+    let coll as Text be req.params["coll"].
+    if not Collections.contains(COLLECTIONS, coll) then
+      return Web.not_found().
+    end
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let problem as Text be "".
+    attempt
+      let doc as Map[Any, Any] be Conversion.expect_map(JSON.parse(form_get(form, "json"))).
+      orm.update(db, coll, req.params["id"], doc).
+    rescue e as Error
+      set problem to e.message.
+    end
+    if problem != "" then
+      let content as Text be html.flash("Save failed: " + problem, true) + html.h1(coll + " / " + req.params["id"], "") + "<p><a href=\"/c/" + coll + "/" + req.params["id"] + "\">Back</a></p>".
+      return render(req, coll, content).
+    end
+    return Web.redirect("/c/" + coll).
+  end).
+
+  Web.post(app, "/c/:coll/:id/delete", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:write").
+    let coll as Text be req.params["coll"].
+    if not Collections.contains(COLLECTIONS, coll) then
+      return Web.not_found().
+    end
+    orm.remove(db, coll, req.params["id"]).
+    return Web.redirect("/c/" + coll).
+  end).
+
+  Web.get(app, "/integrity", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let result as List[Any] be integrity(db).
+    let good as Int be Conversion.expect_int(result[0]).
+    let bad as Int be Conversion.expect_int(result[1]).
+    let verdict as Text be "every page verified".
+    if bad > 0 then
+      set verdict to to_text(bad) + " pages failed their checksum".
+    end
+    let content as Text be html.h1("Integrity", verdict) + html.table(["Pages OK", "Pages bad"], [[to_text(good), to_text(bad)]]).
+    return render(req, "Integrity", content).
+  end).
+
+  Web.get(app, "/export", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let token as Text be sessionauth.csrf_field(req).
+    let form as Text be html.form("/import", "post", token + html.field("Restore from a backup", html.textarea("json", "{\n  \"customers\": []\n}", 8)) + html.button_secondary("Restore")).
+    let content as Text be html.h1("Backup and restore", "logical JSON export of every collection") + html.form("/export.json", "get", html.button("Download export")) + "<h2>Restore</h2>" + form.
+    return render(req, "Backup", content).
+  end).
+
+  Web.get(app, "/export.json", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:read").
+    let resp as Map[Any, Any] be Web.response(200, JSON.stringify_pretty(export_all(db))).
+    return Web.add_header(resp, "content-type", "application/json; charset=utf-8").
+  end).
+
+  Web.post(app, "/import", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "db:write").
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let report as Map[Any, Any] be {}.
+    let problem as Text be "".
+    attempt
+      set report to import_all(db, Conversion.expect_map(JSON.parse(form_get(form, "json")))).
+    rescue e as Error
+      set problem to e.message.
+    end
+    if problem != "" then
+      let content as Text be html.flash("Import failed: " + problem, true) + html.h1("Restore", "") + "<p><a href=\"/export\">Back</a></p>".
+      return render(req, "Backup", content).
+    end
+    let content as Text be html.flash("Restored " + to_text(values.int_of(report, "inserted", 0)) + " documents.", false) + html.h1("Restore complete", "") + html.table(["Inserted", "Skipped"], [[to_text(values.int_of(report, "inserted", 0)), to_text(values.int_of(report, "skipped", 0))]]).
+    return render(req, "Backup", content).
+  end).
+
+  sessionauth.install(app, "/",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return scopes_for(roles).
+    end).
+
+  return app.
+end

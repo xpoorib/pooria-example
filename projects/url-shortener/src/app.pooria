@@ -1,0 +1,240 @@
+# URL shortener: a JSON API for managing links, an HTML dashboard behind a
+# cookie session, and the public /:code redirect that records a click.
+#
+# Click recording happens before the redirect and never fails the request:
+# analytics are valuable but a lost click must not cost a visitor their
+# navigation. The redirect itself is a 302 with Cache-Control: no-store so
+# intermediary caches do not hide clicks.
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/auth/guard".
+use "../../../frameworks/auth/token".
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+use "domain".
+
+function total_links(db as Db) as Int
+  return orm.count(db, "links").
+end
+
+function page(req as Request, db as Db, title as Text, content as Text) as Map[Any, Any]
+  let who as Text be "guest".
+  if sessionauth.signed_in(req) then
+    let user as Map[Any, Any] be orm.get(db, "users", sessionauth.subject(req)).
+    set who to values.text_of(user, "name", sessionauth.subject(req)).
+  end
+  return html.respond({
+    "title": title,
+    "site": "POORIA Shortlinks",
+    "nav": [{"href": "/dashboard", "label": "Dashboard"}, {"href": "/api/docs", "label": "API"}],
+    "active": title,
+    "who": who,
+    "footer": "A URL shortener with click analytics, written in POORIA"
+  }, content).
+end
+
+function dashboard_rows(db as Db) as List[Any]
+  let rows as List[Any] be [].
+  for l in domain.link_rows(db) do
+    let link as Map[Any, Any] be Conversion.expect_map(l).
+    let code as Text be values.text_of(link, "code", "").
+    let state as Text be "active".
+    if not values.bool_of(link, "active", true) then
+      set state to "disabled".
+    end
+    Collections.push(rows, [
+      {"html": html.link("/dashboard/" + code, code)},
+      {"html": "<span class=\"mono\">" + html.escape(values.truncate(values.text_of(link, "url", ""), 70)) + "</span>"},
+      to_text(values.int_of(link, "clicks", 0)),
+      {"html": html.status_badge(state)}
+    ]).
+  end
+  return rows.
+end
+
+function build(db as Db, secret as Text, log as Bool) as Map[Any, Any]
+  let r be api.router({
+    "title": "POORIA Shortlinks API",
+    "version": "1.0.0",
+    "description": "Create short links, follow them, and read per-day click analytics.",
+    "secret": secret,
+    "log": log,
+    "rate": 300
+  }).
+  # Cookie sessions coexist with bearer tokens: the dashboard uses the
+  # former, the JSON API the latter.
+  Web.middleware(r.app, sessionauth.middleware()).
+  api.health(r).
+
+  # ---- JSON API --------------------------------------------------------
+  api.post(r, "/api/v1/auth/login", "Exchange email and password for a bearer token", "", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let clean as Map[Any, Any] be validate.require_valid(body, {
+      "email": {"required": true, "type": "text", "email": true, "trim": true},
+      "password": {"required": true, "type": "text", "max_len": 200}
+    }, false).
+    let user as Map[Any, Any] be domain.authenticate(db, values.text_of(clean, "email", ""), values.text_of(clean, "password", "")).
+    if len(user) == 0 then
+      return API.unauthorized("invalid email or password").
+    end
+    let roles as List[Any] be values.list_of(user, "roles").
+    let issued as Text be token.sign({
+      "sub": values.text_of(user, "id", ""),
+      "email": values.text_of(user, "email", ""),
+      "scopes": domain.scopes_for(roles)
+    }, secret, 3600).
+    return API.ok({"token": issued, "token_type": "Bearer", "expires_in": 3600}).
+  end).
+
+  api.post(r, "/api/v1/links", "Create a short link", "links:write", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let clean as Map[Any, Any] be validate.require_valid(body, domain.LINK_SPEC, false).
+    let resp as Map[Any, Any] be API.bad_request("could not create the link").
+    attempt
+      let created as Map[Any, Any] be domain.create_link(db, values.text_of(clean, "url", ""), values.text_of(clean, "title", ""), values.text_of(clean, "code", ""), guard.subject(req)).
+      set resp to API.created({
+        "code": values.text_of(created, "code", ""),
+        "short_path": "/" + values.text_of(created, "code", ""),
+        "url": values.text_of(created, "url", ""),
+        "title": values.text_of(created, "title", ""),
+        "id": values.text_of(created, "id", ""),
+        "created_at": values.text_of(created, "created_at", "")
+      }).
+    rescue e as Error
+      if Strings.starts_with(e.message, "conflict: ") then
+        set resp to API.conflict(Strings.slice(e.message, 10, Strings.length(e.message))).
+      else
+        set resp to API.bad_request(Strings.slice(e.message, 10, Strings.length(e.message))).
+      end
+    end
+    return resp.
+  end).
+
+  api.get(r, "/api/v1/links", "List links with click totals", "links:read", function(req as Request) as Map[Any, Any]
+    let rows as List[Any] be [].
+    for l in domain.link_rows(db) do
+      let link as Map[Any, Any] be Conversion.expect_map(l).
+      Collections.push(rows, {
+        "code": values.text_of(link, "code", ""),
+        "url": values.text_of(link, "url", ""),
+        "title": values.text_of(link, "title", ""),
+        "clicks": values.int_of(link, "clicks", 0),
+        "active": values.bool_of(link, "active", true)
+      }).
+    end
+    return api.list_response(req, rows, ["code", "url", "title"]).
+  end).
+
+  api.get(r, "/api/v1/links/:code", "Link details and analytics", "links:read", function(req as Request) as Map[Any, Any]
+    let code as Text be req.params["code"].
+    let link as Map[Any, Any] be domain.link_by_code(db, code).
+    if len(link) == 0 then
+      return API.not_found("no link with code " + code).
+    end
+    let stats as Map[Any, Any] be domain.stats_for(db, code).
+    return API.ok({
+      "code": code,
+      "url": values.text_of(link, "url", ""),
+      "title": values.text_of(link, "title", ""),
+      "active": values.bool_of(link, "active", true),
+      "total_clicks": values.int_of(link, "clicks", 0),
+      "by_day": stats["by_day"],
+      "by_referrer": stats["by_referrer"]
+    }).
+  end).
+
+  api.del(r, "/api/v1/links/:code", "Disable a short link (analytics are kept)", "links:write", function(req as Request) as Map[Any, Any]
+    let code as Text be req.params["code"].
+    let link as Map[Any, Any] be domain.link_by_code(db, code).
+    if len(link) == 0 then
+      return API.not_found("no link with code " + code).
+    end
+    let updated as Map[Any, Any] be orm.update(db, "links", values.text_of(link, "id", ""), {"active": false}).
+    return API.ok({"code": code, "active": values.bool_of(updated, "active", false)}).
+  end).
+
+  # ---- browser dashboard ----------------------------------------------
+  sessionauth.install(r.app, "/dashboard",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return domain.authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return domain.scopes_for(roles).
+    end).
+
+  Web.get(r.app, "/dashboard", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "links:read").
+    let content as Text be html.h1("Links", to_text(total_links(db)) + " short links") + html.table(["Code", "Target", "Clicks", "State"], dashboard_rows(db)).
+    return page(req, db, "Dashboard", content).
+  end).
+
+  Web.get(r.app, "/dashboard/:code", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "links:read").
+    let code as Text be req.params["code"].
+    let link as Map[Any, Any] be domain.link_by_code(db, code).
+    if len(link) == 0 then
+      return Web.not_found().
+    end
+    let stats as Map[Any, Any] be domain.stats_for(db, code).
+    let day_rows as List[Any] be [].
+    for row in values.list_of(stats, "by_day") do
+      let pair as List[Any] be Conversion.expect_list(row).
+      Collections.push(day_rows, [Conversion.expect_text(pair[0]), to_text(Conversion.expect_int(pair[1]))]).
+    end
+    let ref_rows as List[Any] be [].
+    for row in values.list_of(stats, "by_referrer") do
+      let pair as List[Any] be Conversion.expect_list(row).
+      Collections.push(ref_rows, [Conversion.expect_text(pair[0]), to_text(Conversion.expect_int(pair[1]))]).
+    end
+    let content as Text be html.h1("/" + code, values.text_of(link, "url", "")) + "<div class=\"grid\">" + html.card("Total clicks", to_text(values.int_of(link, "clicks", 0)), "since creation") + html.card("Active", to_text(values.bool_of(link, "active", true)), "disabled links stop redirecting") + "</div><h2>By day</h2>" + html.table(["Day", "Clicks"], day_rows) + "<h2>By referrer</h2>" + html.table(["Referrer", "Clicks"], ref_rows).
+    return page(req, db, "Link " + code, content).
+  end).
+
+  Web.post(r.app, "/dashboard/:code/disable", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "links:write").
+    let code as Text be req.params["code"].
+    let link as Map[Any, Any] be domain.link_by_code(db, code).
+    if len(link) > 0 then
+      orm.update(db, "links", values.text_of(link, "id", ""), {"active": false}).
+    end
+    return Web.redirect("/dashboard").
+  end).
+
+  api.install_docs(r).
+
+  # ---- public redirect (registered last: /:code would otherwise shadow
+  #      single-segment fixed routes such as /openapi.json) --------------
+  Web.get(r.app, "/:code", function(req as Request) as Map[Any, Any]
+    let code as Text be req.params["code"].
+    let link as Map[Any, Any] be domain.link_by_code(db, code).
+    if len(link) == 0 then
+      return Web.add_header(Web.response(404, html.page({"title": "Not found", "site": "POORIA Shortlinks"}, html.h1("No such link", "/" + code + " does not exist."))), "content-type", "text/html; charset=utf-8").
+    end
+    if not values.bool_of(link, "active", true) then
+      return Web.add_header(Web.response(410, html.page({"title": "Disabled", "site": "POORIA Shortlinks"}, html.h1("Link disabled", "This short link has been retired."))), "content-type", "text/html; charset=utf-8").
+    end
+    let referrer as Text be values.text_of(req.headers, "referer", "").
+    let agent as Text be values.text_of(req.headers, "user-agent", "").
+    attempt
+      domain.record_click(db, code, referrer, agent).
+    rescue e as Error
+      # analytics must never block a redirect
+      print("[warn] click not recorded: " + e.message).
+    end
+    let resp as Map[Any, Any] be Web.redirect(values.text_of(link, "url", "")).
+    return Web.add_header(resp, "cache-control", "no-store").
+  end).
+
+  return r.app.
+end
+

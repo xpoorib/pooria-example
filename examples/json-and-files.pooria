@@ -1,0 +1,33 @@
+# JSON round trips and a temporary file, without any third-party help.
+#
+#   por run examples/json-and-files.pooria
+
+use JSON.
+use Strings.
+use Files.
+use Conversion.
+use Collections.
+
+let document as Map[Any, Any] be {
+  "service": "inventory",
+  "version": 1,
+  "flags": {"beta": true},
+  "hosts": ["edge-1", "edge-2"]
+}.
+
+let text as Text be JSON.stringify_pretty(document).
+print(text).
+
+let dir as Text be Files.temp_dir().
+let path as Text be dir + "/config.json".
+Files.write(path, text).
+print("wrote " + to_text(Strings.length(text)) + " characters to " + path).
+
+let reloaded as Map[Any, Any] be Conversion.expect_map(JSON.parse(Files.read(path))).
+print("reloaded service: " + to_text(reloaded)).
+
+let hosts as List[Any] be Conversion.expect_list(reloaded["hosts"]).
+print("hosts: " + to_text(len(hosts)) + " -> " + to_text(Collections.reverse(hosts))).
+
+Files.remove_all(dir).
+print("cleaned up").

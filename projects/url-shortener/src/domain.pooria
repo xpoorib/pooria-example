@@ -1,0 +1,226 @@
+# Link shortener domain: code generation, URL validation, click recording
+# and analytics aggregation.
+#
+# Codes are random base62 strings rather than a counter: a counter leaks how
+# many links exist and makes enumeration trivial. Collisions are checked
+# against the store, and a custom code must match the same alphabet.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/core/random".
+use "../../../frameworks/validation/validate".
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["links:read", "links:write"],
+  "analyst": ["links:read"]
+}.
+
+let ALPHABET be "abcdefghijkmnopqrstuvwxyz23456789".
+# Custom codes may use any lowercase letter or digit (plus "-"), while
+# generated codes avoid look-alike characters so they can be read aloud.
+let CODE_CHARS be "abcdefghijklmnopqrstuvwxyz0123456789-".
+
+let LINK_SPEC as Map[Any, Any] be {
+  "url": {"required": true, "type": "text", "min_len": 10, "max_len": 2000, "trim": true},
+  "title": {"type": "text", "max_len": 120, "trim": true},
+  "code": {"type": "text", "min_len": 3, "max_len": 24, "trim": true}
+}.
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  let problems as List[Any] be validate.password_errors(secret_text).
+  if len(problems) > 0 then
+    raise "password " + Conversion.expect_text(problems[0]).
+  end
+  return orm.put(db, "users", {
+    "email": Strings.lower(email),
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16)
+  }).
+end
+
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+# Only http and https targets are accepted: a shortener that redirects to
+# javascript: or data: URLs is an XSS gadget, not a service.
+function valid_target(url as Text) as Bool
+  let lower as Text be Strings.lower(url).
+  if not (Strings.starts_with(lower, "http://") or Strings.starts_with(lower, "https://")) then
+    return false.
+  end
+  if Strings.contains(url, " ") then
+    return false.
+  end
+  let host_part as Text be Strings.slice(url, Strings.find(url, "//") + 2, Strings.length(url)).
+  return Strings.length(host_part) > 0.
+end
+
+function valid_code(code as Text) as Bool
+  if Strings.length(code) < 3 or Strings.length(code) > 24 then
+    return false.
+  end
+  for ch in code do
+    if not Strings.contains(CODE_CHARS, ch) then
+      return false.
+    end
+  end
+  return true.
+end
+
+function random_code() as Text
+  let out as Text be "".
+  for i from 1 to 7 do
+    let index as Int be random.int_below(Strings.length(ALPHABET)).
+    set out to out + Strings.slice(ALPHABET, index, index + 1).
+  end
+  return out.
+end
+
+function link_by_code(db as Db, code as Text) as Map[Any, Any]
+  return orm.find_by(db, "links", "code", code).
+end
+
+function fresh_code(db as Db) as Text
+  let candidate as Text be random_code().
+  let trying be true.
+  while trying do
+    if len(link_by_code(db, candidate)) == 0 then
+      set trying to false.
+    else
+      set candidate to random_code().
+    end
+  end
+  return candidate.
+end
+
+# Create a link; raises "link: ..." style messages that the route turns into
+# 400/409 responses.
+function create_link(db as Db, url as Text, title as Text, wanted_code as Text, owner as Text) as Map[Any, Any]
+  if not valid_target(url) then
+    raise "url must be an absolute http:// or https:// address".
+  end
+  let code as Text be wanted_code.
+  let custom as Bool be code != "".
+  if custom then
+    if not valid_code(code) then
+      raise "code must be 3..24 characters from a-z, 0-9 or -".
+    end
+    if len(link_by_code(db, code)) > 0 then
+      raise "conflict: code '" + code + "' is already in use".
+    end
+  end
+  if not custom then
+    set code to fresh_code(db).
+  end
+  return orm.put(db, "links", {
+    "code": code,
+    "url": url,
+    "title": title,
+    "owner": owner,
+    "active": true,
+    "clicks": 0
+  }).
+end
+
+function record_click(db as Db, code as Text, referrer as Text, agent as Text) as Void
+  let now as Int be values.now_ms().
+  orm.put(db, "clicks", {
+    "code": code,
+    "day": values.day_key(now),
+    "referrer": values.truncate(referrer, 200),
+    "agent": values.truncate(agent, 200),
+    "at": values.iso(now)
+  }).
+  orm.increment(db, "links", values.text_of(link_by_code(db, code), "id", ""), "clicks", 1).
+end
+
+function clicks_for(db as Db, code as Text) as List[Any]
+  let out as List[Any] be [].
+  for c in orm.all(db, "clicks") do
+    let click as Map[Any, Any] be Conversion.expect_map(c).
+    if values.text_of(click, "code", "") == code then
+      Collections.push(out, click).
+    end
+  end
+  return out.
+end
+
+function stats_for(db as Db, code as Text) as Map[Any, Any]
+  let clicks as List[Any] be clicks_for(db, code).
+  let referrers as List[Any] be [].
+  for c in clicks do
+    let click as Map[Any, Any] be Conversion.expect_map(c).
+    let ref as Text be values.text_of(click, "referrer", "").
+    if ref == "" then
+      set ref to "direct".
+    end
+    Collections.push(referrers, ref).
+  end
+  return {
+    "code": code,
+    "total": len(clicks),
+    "by_day": values.count_by(clicks, "day"),
+    "by_referrer": values.count_by(referrers_as_docs(referrers), "referrer")
+  }.
+end
+
+function referrers_as_docs(referrers as List[Any]) as List[Any]
+  let docs as List[Any] be [].
+  for r in referrers do
+    Collections.push(docs, {"referrer": Conversion.expect_text(r)}).
+  end
+  return docs.
+end
+
+# Links with their click counts, newest first.
+function link_rows(db as Db) as List[Any]
+  return orm.all(db, "links").
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-links-schema", "up": function() as Void
+      schema.define(db, "links", LINK_SPEC).
+      schema.define(db, "clicks", {"code": {"type": "text"}, "day": {"type": "text"}}).
+    end}
+  ]).
+end
+
+function seed(db as Db) as Bool
+  let created be false.
+  if orm.count(db, "users") == 0 then
+    create_user(db, "admin@example.com", "Ada Admin", "PooriaDemo2026", ["admin"]).
+    set created to true.
+  end
+  if orm.count(db, "links") == 0 then
+    create_link(db, "https://github.com/xpoorib/pooria-language", "POORIA language repository", "lang", "seed").
+    create_link(db, "https://github.com/xpoorib/pooria-language/blob/main/docs/language-spec.md", "Language specification", "spec", "seed").
+    set created to true.
+  end
+  return created.
+end

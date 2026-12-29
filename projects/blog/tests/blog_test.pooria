@@ -1,0 +1,115 @@
+# Blog tests: publication rules, search ranking, anonymous comments,
+# moderation state machine, RSS output and scope checks.
+
+use Strings.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/domain".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/blog.db").
+domain.migrate(db).
+domain.seed(db).
+let web be app.build(db, "http://test.local", false).
+
+function moderator_cookie() as Text
+  return http.login_form(web, "moderator@example.com", "PooriaDemo2026").
+end
+
+function author_cookie() as Text
+  return http.login_form(web, "author@example.com", "PooriaDemo2026").
+end
+
+function post_id(slug as Text) as Text
+  return values.text_of(domain.post_by_slug(db, slug), "id", "").
+end
+
+let s be testkit.suite("blog").
+
+testkit.test(s, "the index shows published posts and hides drafts", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "Writing a bytecode verifier", "published post listed").
+  testkit.falsity(Strings.contains(http.body(resp), "Notes towards a self-hosting plan"), "draft hidden").
+end).
+
+testkit.test(s, "search ranks matching posts and reports misses", function() as Void
+  let hit be http.get(web, "/?q=bytecode").
+  testkit.contains(http.body(hit), "Writing a bytecode verifier", "search hit").
+  testkit.falsity(Strings.contains(http.body(hit), "A database that fits in a page"), "non-matching post excluded").
+  let miss be http.get(web, "/?q=quantum").
+  testkit.contains(http.body(miss), "No posts match.", "empty state").
+end).
+
+testkit.test(s, "a reader can comment and the comment waits for moderation", function() as Void
+  let resp be http.submit(web, "/posts/writing-a-bytecode-verifier/comments", {"author": "Reader", "email": "r@example.com", "body": "A useful explanation, thanks."}, "").
+  testkit.equal_int(http.status(resp), 302, "redirect after submit").
+  testkit.contains(http.header(resp, "location"), "posted=1", "confirmation flag").
+  let page be http.get(web, "/posts/writing-a-bytecode-verifier").
+  testkit.falsity(Strings.contains(http.body(page), "A useful explanation"), "pending comment not public").
+  let pending as List[Any] be domain.pending_comments(db).
+  testkit.truth(len(pending) >= 1, "comment queued").
+end).
+
+testkit.test(s, "invalid comments are rejected with a message", function() as Void
+  let resp be http.submit(web, "/posts/writing-a-bytecode-verifier/comments", {"author": "x", "body": "short"}, "").
+  testkit.equal_int(http.status(resp), 200, "form re-rendered").
+  testkit.contains(http.body(resp), "must be at least", "validation message").
+end).
+
+testkit.test(s, "a moderator approves a comment and it becomes public", function() as Void
+  let cookie as Text be moderator_cookie().
+  testkit.truth(cookie != "", "moderator session").
+  let queue as Map[Any, Any] be http.browser_get(web, "/moderate", cookie).
+  testkit.equal_int(http.status(queue), 200, "queue page").
+  let token as Text be http.extract_csrf(http.body(queue)).
+  testkit.truth(token != "", "csrf token present").
+  let pending as List[Any] be domain.pending_comments(db).
+  testkit.truth(len(pending) >= 1, "queue not empty").
+  let target as Map[Any, Any] be Conversion.expect_map(pending[0]).
+  let id as Text be values.text_of(target, "id", "").
+  let resp be http.submit(web, "/moderate/" + id + "/approve", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(resp), 302, "approval redirects").
+  let after as Map[Any, Any] be orm.get(db, "comments", id).
+  testkit.equal_text(values.text_of(after, "status", ""), "approved", "status changed").
+end).
+
+testkit.test(s, "an author cannot reach the moderation queue", function() as Void
+  let cookie as Text be author_cookie().
+  let resp be http.browser_get(web, "/moderate", cookie).
+  testkit.equal_int(http.status(resp), 403, "forbidden").
+  testkit.contains(http.body(resp), "blog:moderate", "message names the scope").
+end).
+
+testkit.test(s, "moderation only decides pending comments once", function() as Void
+  let pending as List[Any] be domain.pending_comments(db).
+  let first as Map[Any, Any] be Conversion.expect_map(pending[0]).
+  let id as Text be values.text_of(first, "id", "").
+  testkit.equal_bool(domain.moderate(db, id, "approved", "tester"), true, "first decision applies").
+  testkit.equal_bool(domain.moderate(db, id, "rejected", "tester"), false, "second decision refused").
+end).
+
+testkit.test(s, "the RSS feed lists published posts with escaped markup", function() as Void
+  let resp be http.get(web, "/feed.xml").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.header(resp, "content-type"), "rss+xml", "content type").
+  testkit.contains(http.body(resp), "<rss version=\"2.0\">", "rss root").
+  testkit.contains(http.body(resp), "http://test.local/posts/writing-a-bytecode-verifier", "absolute links use the configured base URL").
+  testkit.falsity(Strings.contains(http.body(resp), "self-hosting"), "draft excluded from the feed").
+end).
+
+testkit.test(s, "a draft is not reachable by slug", function() as Void
+  let resp be http.get(web, "/posts/notes-towards-a-self-hosting-plan").
+  testkit.equal_int(http.status(resp), 404, "draft 404").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

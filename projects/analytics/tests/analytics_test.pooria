@@ -1,0 +1,127 @@
+# Analytics tests: ingestion rules, read-time aggregation, funnels, CSV export
+# and the dashboard render.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be app.open_store(dir + "/analytics.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, "test-secret-0123456789abcdefghij", false).
+
+function api_token(email as Text) as Text
+  let resp be http.post(web, "/api/v1/auth/login", JSON.stringify({"email": email, "password": "PooriaDemo2026"})).
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(resp)), "data").
+  return values.text_of(data, "token", "").
+end
+
+function bearer(access as Text) as Map[Text, Text]
+  return {"authorization": "Bearer " + access, "content-type": "application/json"}.
+end
+
+let s be testkit.suite("analytics").
+
+testkit.test(s, "ingestion requires a write token", function() as Void
+  let anonymous be http.post(web, "/api/v1/events", JSON.stringify({"name": "visit", "user": "u-x"})).
+  testkit.equal_int(http.status(anonymous), 401, "no token").
+  let token as Text be api_token("collector@example.com").
+  let accepted as Map[Any, Any] be http.request(web, "POST", "/api/v1/events", JSON.stringify({"name": "visit", "user": "u-x"}), bearer(token)).
+  testkit.equal_int(http.status(accepted), 201, "collector may write").
+  testkit.contains(http.body(accepted), "day", "day bucket returned").
+end).
+
+testkit.test(s, "a collector cannot read metrics", function() as Void
+  let token as Text be api_token("collector@example.com").
+  let resp be http.request(web, "GET", "/api/v1/metrics/overview", "", bearer(token)).
+  testkit.equal_int(http.status(resp), 403, "write-only role").
+end).
+
+testkit.test(s, "short names are rejected and long batches are refused", function() as Void
+  let token as Text be api_token("admin@example.com").
+  let bad as Map[Any, Any] be http.request(web, "POST", "/api/v1/events", JSON.stringify({"name": "x"}), bearer(token)).
+  testkit.equal_int(http.status(bad), 400, "name too short").
+  let many as List[Any] be [].
+  for i from 1 to 101 do
+    Collections.push(many, {"name": "visit", "user": "u" + to_text(i)}).
+  end
+  let batch as Map[Any, Any] be http.request(web, "POST", "/api/v1/events/batch", JSON.stringify({"events": many}), bearer(token)).
+  testkit.equal_int(http.status(batch), 400, "batch cap").
+end).
+
+testkit.test(s, "a batch records events and reports rejections", function() as Void
+  let token as Text be api_token("admin@example.com").
+  let payload as Text be JSON.stringify({"events": [{"name": "visit", "user": "u-batch"}, {"name": "x", "user": "u-batch"}]}).
+  let resp as Map[Any, Any] be http.request(web, "POST", "/api/v1/events/batch", payload, bearer(token)).
+  testkit.equal_int(http.status(resp), 200, "batch accepted").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(resp)), "data").
+  testkit.equal_int(values.int_of(data, "accepted", 0), 1, "one accepted").
+  testkit.equal_int(len(values.list_of(data, "rejected")), 1, "one rejected").
+end).
+
+testkit.test(s, "the overview aggregates by day and by event name", function() as Void
+  let token as Text be api_token("admin@example.com").
+  let resp be http.request(web, "GET", "/api/v1/metrics/overview?days=30", "", bearer(token)).
+  testkit.equal_int(http.status(resp), 200, "status").
+  let data as Map[Any, Any] be values.map_of(Conversion.expect_map(http.json(resp)), "data").
+  let total as Int be values.int_of(data, "events", 0).
+  testkit.truth(total >= 30, "seeded window has events").
+  let by_day as List[Any] be values.list_of(data, "by_day").
+  let counted be 0.
+  for row in by_day do
+    set counted to counted + Conversion.expect_int(Conversion.expect_list(row)[1]).
+  end
+  testkit.equal_int(counted, total, "day buckets sum to the total").
+  testkit.truth(values.int_of(data, "unique_users", 0) >= 5, "seeded users counted").
+end).
+
+testkit.test(s, "the funnel reports users per step and shrinks", function() as Void
+  let token as Text be api_token("admin@example.com").
+  let resp be http.request(web, "GET", "/api/v1/metrics/funnel?days=30&steps=visit,signup,activate", "", bearer(token)).
+  testkit.equal_int(http.status(resp), 200, "status").
+  let steps as List[Any] be values.list_of(values.map_of(Conversion.expect_map(http.json(resp)), "data"), "steps").
+  testkit.equal_int(len(steps), 3, "three steps").
+  let first as Map[Any, Any] be Conversion.expect_map(steps[0]).
+  let last as Map[Any, Any] be Conversion.expect_map(steps[2]).
+  testkit.truth(values.int_of(first, "users", 0) >= values.int_of(last, "users", 0), "funnel narrows").
+end).
+
+testkit.test(s, "the CSV export carries a header and one row per event", function() as Void
+  let token as Text be api_token("admin@example.com").
+  let resp be http.request(web, "GET", "/api/v1/events/export.csv", "", bearer(token)).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.header(resp, "content-type"), "text/csv", "csv content type").
+  let lines as List[Any] be Strings.split(http.body(resp), "\n").
+  testkit.equal_text(Conversion.expect_text(lines[0]), "at,name,user,day", "header row").
+  testkit.equal_int(len(lines) - 2, orm.count(db, "events"), "one row per event").
+end).
+
+testkit.test(s, "the dashboard requires a session and renders an SVG chart", function() as Void
+  let anonymous be http.get(web, "/").
+  testkit.equal_int(http.status(anonymous), 302, "redirect").
+  let cookie as Text be http.login_form(web, "admin@example.com", "PooriaDemo2026").
+  let page as Map[Any, Any] be http.browser_get(web, "/", cookie).
+  testkit.equal_int(http.status(page), 200, "dashboard").
+  testkit.contains(http.body(page), "<svg", "inline chart").
+  testkit.contains(http.body(page), "Unique users", "cards").
+  testkit.contains(http.body(page), "Funnel", "funnel table").
+end).
+
+testkit.test(s, "day bucketing follows the store's ISO days", function() as Void
+  let sample as Text be values.day_key(values.now_ms()).
+  testkit.equal_int(Strings.length(sample), 10, "YYYY-MM-DD").
+  testkit.equal_text(Strings.slice(sample, 4, 5), "-", "separator").
+end).
+
+testkit.finish(s).
+app.close_store(db).
+Files.remove_all(dir).

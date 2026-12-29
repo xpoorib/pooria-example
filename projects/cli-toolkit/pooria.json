@@ -1,0 +1,7 @@
+{
+  "name": "cli-toolkit",
+  "version": "1.0.0",
+  "description": "POORIA developer toolkit",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

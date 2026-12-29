@@ -1,0 +1,113 @@
+# HMAC-SHA256 (RFC 2104 / FIPS 198-1) and PBKDF2-HMAC-SHA256 (RFC 8018)
+# built on the pure-POORIA SHA-256 in sha256.pooria.
+#
+# Verified against the published vectors:
+#   * RFC 4231 cases 1-4, 6 and 7 (HMAC-SHA256)
+#   * RFC 7914 / widely published PBKDF2-HMAC-SHA256 vectors
+#     (password="password", salt="salt", c=1, c=2, dkLen=32)
+
+use Binary.
+use Collections.
+use Conversion.
+use "sha256".
+
+fix BLOCK be 64.
+
+function bytes_xor(a as Int, b as Int) as Int
+  return sha256.xor32(a, b).
+end
+
+# Concatenate two byte lists into a fresh list.
+function concat(a as List[Any], b as List[Any]) as List[Any]
+  let out as List[Any] be Binary.copy(a).
+  for x in b do
+    Collections.push(out, Conversion.expect_int(x)).
+  end
+  return out.
+end
+
+# HMAC key schedule: hash keys longer than the block size, zero-pad the rest.
+function block_key(key as List[Any]) as List[Any]
+  let k as List[Any] be [].
+  if len(key) > BLOCK then
+    set k to sha256.hash_bytes(key).
+  else
+    set k to Binary.copy(key).
+  end
+  while len(k) < BLOCK do
+    Collections.push(k, 0).
+  end
+  return k.
+end
+
+function pad_with(k as List[Any], byte as Int) as List[Any]
+  let out as List[Any] be [].
+  for b in k do
+    Collections.push(out, bytes_xor(Conversion.expect_int(b), byte)).
+  end
+  return out.
+end
+
+# HMAC-SHA256 of a byte list under a byte-list key. 32 bytes.
+function hmac_bytes(key as List[Any], message as List[Any]) as List[Any]
+  let k as List[Any] be block_key(key).
+  let inner as List[Any] be pad_with(k, 0x36).
+  let outer as List[Any] be pad_with(k, 0x5c).
+  let inner_hash as List[Any] be sha256.hash_bytes(concat(inner, message)).
+  return sha256.hash_bytes(concat(outer, inner_hash)).
+end
+
+# HMAC-SHA256 of UTF-8 text under a text key; lowercase hex result.
+function hmac_hex(key as Text, message as Text) as Text
+  return Binary.to_hex(hmac_bytes(Binary.str_bytes(key), Binary.str_bytes(message))).
+end
+
+# HMAC over raw bytes with a text key.
+function hmac_bytes_keyed(key as Text, message as List[Any]) as List[Any]
+  return hmac_bytes(Binary.str_bytes(key), message).
+end
+
+# Big-endian 4-byte block index, as PBKDF2 requires.
+function block_index(i as Int) as List[Any]
+  return [(i / 16777216) % 256, (i / 65536) % 256, (i / 256) % 256, i % 256].
+end
+
+# PBKDF2-HMAC-SHA256. `iterations` >= 1, `dk_len` in 1..1024.
+#
+# Cost note: one HMAC in this interpreter is ~4 SHA-256 blocks (~4 ms on
+# the reference VM), so the iteration count is the caller's performance
+# decision. See frameworks/auth/password.pooria and docs/security.md.
+function pbkdf2(password as Text, salt as List[Any], iterations as Int, dk_len as Int) as List[Any]
+  if iterations < 1 then
+    raise "pbkdf2: iterations must be >= 1".
+  end
+  if dk_len < 1 or dk_len > 1024 then
+    raise "pbkdf2: derived key length must be 1..1024".
+  end
+  let key as List[Any] be Binary.str_bytes(password).
+  let out as List[Any] be [].
+  let blocks as Int be (dk_len + 31) / 32.
+  let block as Int be 1.
+  while block <= blocks do
+    let u as List[Any] be hmac_bytes(key, concat(salt, block_index(block))).
+    let t as List[Any] be Binary.copy(u).
+    let round be 1.
+    while round < iterations do
+      set u to hmac_bytes(key, u).
+      for i from 0 to 31 do
+        set t[i] to bytes_xor(Conversion.expect_int(t[i]), Conversion.expect_int(u[i])).
+      end
+      set round to round + 1.
+    end
+    for b in t do
+      Collections.push(out, Conversion.expect_int(b)).
+    end
+    set block to block + 1.
+  end
+  return Binary.slice(out, 0, dk_len).
+end
+
+# PBKDF2 of UTF-8 text, returned as lowercase hex.
+function pbkdf2_hex(password as Text, salt as Text, iterations as Int, dk_len as Int) as Text
+  return Binary.to_hex(pbkdf2(password, Binary.str_bytes(salt), iterations, dk_len)).
+end

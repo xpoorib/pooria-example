@@ -1,0 +1,414 @@
+# Task manager: a command-line todo tracker backed by the POORIA DB.
+#
+# Because POORIA 0.1 exposes no process argv, commands arrive either from the
+# TASK_ARGS environment variable or from the interactive prompt implemented by
+# cli.dispatch (see docs/GAP-AUDIT.md). Everything else is a normal CLI: short
+# integer ids scoped per database, filters, JSON export and exit codes.
+#
+#   TASK_ARGS="add 'Write the docs' --priority high --due 2026-01-15" por run ...
+#   TASK_ARGS="list --open" por run ...
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/cli/cli".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+
+
+
+
+
+
+
+
+
+# Filters: --open / --done, --project, --priority, --overdue
+
+
+
+# Aggregate counters used by the stats command and the tests.
+
+# ---- commands -------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Run one command line against a database. Kept here so callers (and tests)
+# never have to pass a CliApp across module boundaries, which would drag the
+# framework record type between two module graphs.
+
+let PRIORITIES as List[Any] be ["low", "normal", "high"].
+
+let TASK_SPEC as Map[Any, Any] be {
+  "title": {"required": true, "type": "text", "min_len": 2, "max_len": 160, "trim": true},
+  "priority": {"type": "text", "one_of": ["low", "normal", "high"]},
+  "project": {"type": "text", "max_len": 40, "trim": true},
+  "due": {"type": "text", "max_len": 10, "date": true},
+  "notes": {"type": "text", "max_len": 1000}
+}.
+
+function next_seq(db as Db) as Int
+  let meta as Map[Any, Any] be orm.get(db, "meta", "counter").
+  let current as Int be values.int_of(meta, "seq", 0) + 1.
+  if len(meta) == 0 then
+    orm.put(db, "meta", {"id": "counter", "seq": current}).
+  else
+    orm.update(db, "meta", "counter", {"seq": current}).
+  end
+  return current.
+end
+
+function by_seq(db as Db, seq as Int) as Map[Any, Any]
+  let wanted as Text be to_text(seq).
+  for row in orm.all(db, "tasks") do
+    let task as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(task, "seq", "") == wanted then
+      return task.
+    end
+  end
+  return {}.
+end
+
+function all_tasks(db as Db) as List[Any]
+  let rows as List[Any] be orm.all(db, "tasks").
+  let out as List[Any] be [].
+  # insertion sort on the integer seq, ascending
+  for r in rows do
+    let task as Map[Any, Any] be Conversion.expect_map(r).
+    let placed as Bool be false.
+    let index be 0.
+    while not placed and index < len(out) do
+      let other as Map[Any, Any] be Conversion.expect_map(out[index]).
+      if values.text_of(other, "seq", "") > values.text_of(task, "seq", "") then
+        Collections.insert(out, index, task).
+        set placed to true.
+      end
+      set index to index + 1.
+    end
+    if not placed then
+      Collections.push(out, task).
+    end
+  end
+  return out.
+end
+
+function days_until(due as Text) as Int
+  if due == "" then
+    return 99999.
+  end
+  let now as Text be values.iso_now().
+  let today as Text be Strings.slice(now, 0, 10).
+  return (values.parse_iso(due + "T00:00:00Z", 0) - values.parse_iso(today + "T00:00:00Z", 0)) / 86400000.
+end
+
+function add_task(db as Db, title as Text, priority as Text, project as Text, due as Text, notes as Text) as Map[Any, Any]
+  let checked as Map[Any, Any] be validate.check({"title": title, "priority": priority, "project": project, "due": due, "notes": notes}, TASK_SPEC, false).
+  if not values.bool_of(checked, "ok", false) then
+    raise "invalid task: " + validate.first_error(checked).
+  end
+  let clean as Map[Any, Any] be values.map_of(checked, "values").
+  let seq as Int be next_seq(db).
+  return orm.put(db, "tasks", {
+    "seq": to_text(seq),
+    "title": values.text_of(clean, "title", ""),
+    "priority": values.text_of(clean, "priority", "normal"),
+    "project": values.text_of(clean, "project", "inbox"),
+    "due": values.text_of(clean, "due", ""),
+    "notes": values.text_of(clean, "notes", ""),
+    "done": false
+  }).
+end
+
+function complete(db as Db, seq as Int) as Bool
+  let task as Map[Any, Any] be by_seq(db, seq).
+  if len(task) == 0 then
+    return false.
+  end
+  orm.update(db, "tasks", values.text_of(task, "id", ""), {"done": true, "completed_at": values.iso_now()}).
+  return true.
+end
+
+function remove_task(db as Db, seq as Int) as Bool
+  let task as Map[Any, Any] be by_seq(db, seq).
+  if len(task) == 0 then
+    return false.
+  end
+  return orm.remove(db, "tasks", values.text_of(task, "id", "")).
+end
+
+function filtered(db as Db, open_only as Bool, done_only as Bool, project as Text, priority as Text, overdue as Bool) as List[Any]
+  let out as List[Any] be [].
+  for row in all_tasks(db) do
+    let task as Map[Any, Any] be Conversion.expect_map(row).
+    let done as Bool be values.bool_of(task, "done", false).
+    let keep as Bool be true.
+    if open_only and done then
+      set keep to false.
+    end
+    if done_only and not done then
+      set keep to false.
+    end
+    if project != "" and values.text_of(task, "project", "") != project then
+      set keep to false.
+    end
+    if priority != "" and values.text_of(task, "priority", "") != priority then
+      set keep to false.
+    end
+    if overdue then
+      let is_late as Bool be days_until(values.text_of(task, "due", "")) < 0.
+      if done or not is_late then
+        set keep to false.
+      end
+    end
+    if keep then
+      Collections.push(out, task).
+    end
+  end
+  return out.
+end
+
+function line_for(task as Map[Any, Any]) as List[Any]
+  let state as Text be "open".
+  if values.bool_of(task, "done", false) then
+    set state to "done".
+  end
+  let due as Text be values.text_of(task, "due", "").
+  if due == "" then
+    set due to "-".
+  end
+  return [
+    values.text_of(task, "seq", ""),
+    state,
+    values.text_of(task, "priority", ""),
+    values.text_of(task, "project", ""),
+    due,
+    values.text_of(task, "title", "")
+  ].
+end
+
+function table_for(tasks as List[Any]) as Text
+  let rows as List[Any] be [].
+  for t in tasks do
+    Collections.push(rows, line_for(Conversion.expect_map(t))).
+  end
+  return cli.table(["#", "State", "Priority", "Project", "Due", "Title"], rows).
+end
+
+function summary(db as Db) as Map[Any, Any]
+  let tasks as List[Any] be all_tasks(db).
+  let open_count be 0.
+  let done_count be 0.
+  let overdue_count be 0.
+  let high_count be 0.
+  for t in tasks do
+    let task as Map[Any, Any] be Conversion.expect_map(t).
+    if values.bool_of(task, "done", false) then
+      set done_count to done_count + 1.
+    else
+      set open_count to open_count + 1.
+      if days_until(values.text_of(task, "due", "")) < 0 then
+        set overdue_count to overdue_count + 1.
+      end
+    end
+    if values.text_of(task, "priority", "") == "high" and not values.bool_of(task, "done", false) then
+      set high_count to high_count + 1.
+    end
+  end
+  return {
+    "total": len(tasks),
+    "open": open_count,
+    "done": done_count,
+    "overdue": overdue_count,
+    "high_priority_open": high_count,
+    "by_project": values.count_by(tasks, "project"),
+    "by_priority": values.count_by(tasks, "priority")
+  }.
+end
+
+function cmd_add(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let title as Text be cli.positional(args, 0, "").
+    if title == "" then
+      print("usage: add <title> [--priority low|normal|high] [--project NAME] [--due YYYY-MM-DD] [--notes TEXT]").
+      return 2.
+    end
+    let task as Map[Any, Any] be {}.
+    attempt
+      set task to add_task(db, title, cli.flag_text(args, "priority", "normal"), cli.flag_text(args, "project", "inbox"), cli.flag_text(args, "due", ""), cli.flag_text(args, "notes", "")).
+    rescue e as Error
+      print("error: " + e.message).
+      return 1.
+    end
+    print("added #" + values.text_of(task, "seq", "") + ": " + values.text_of(task, "title", "")).
+    return 0.
+  end.
+end
+
+function cmd_list(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let tasks as List[Any] be filtered(db, cli.flag_bool(args, "open"), cli.flag_bool(args, "done"), cli.flag_text(args, "project", ""), cli.flag_text(args, "priority", ""), cli.flag_bool(args, "overdue")).
+    if cli.flag_bool(args, "json") then
+      print(JSON.stringify(tasks)).
+      return 0.
+    end
+    if len(tasks) == 0 then
+      print("no tasks match.").
+      return 0.
+    end
+    print(table_for(tasks)).
+    return 0.
+  end.
+end
+
+function cmd_done(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let raw as Text be cli.positional(args, 0, "").
+    if raw == "" then
+      print("usage: done <id>").
+      return 2.
+    end
+    let seq as Int be to_int(raw).
+    if not complete(db, seq) then
+      print("no task #" + raw).
+      return 1.
+    end
+    print("completed #" + raw).
+    return 0.
+  end.
+end
+
+function cmd_remove(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let raw as Text be cli.positional(args, 0, "").
+    if raw == "" then
+      print("usage: remove <id>").
+      return 2.
+    end
+    if not remove_task(db, to_int(raw)) then
+      print("no task #" + raw).
+      return 1.
+    end
+    print("removed #" + raw).
+    return 0.
+  end.
+end
+
+function cmd_show(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let raw as Text be cli.positional(args, 0, "").
+    if raw == "" then
+      print("usage: show <id>").
+      return 2.
+    end
+    let task as Map[Any, Any] be by_seq(db, to_int(raw)).
+    if len(task) == 0 then
+      print("no task #" + raw).
+      return 1.
+    end
+    print(JSON.stringify_pretty(task)).
+    return 0.
+  end.
+end
+
+function cmd_stats(db as Db) as Func
+  return function(args as CliArgs) as Int
+    let data as Map[Any, Any] be summary(db).
+    print(cli.kv("total", to_text(values.int_of(data, "total", 0)))).
+    print(cli.kv("open", to_text(values.int_of(data, "open", 0)))).
+    print(cli.kv("done", to_text(values.int_of(data, "done", 0)))).
+    print(cli.kv("overdue", to_text(values.int_of(data, "overdue", 0)))).
+    print(cli.kv("high priority open", to_text(values.int_of(data, "high_priority_open", 0)))).
+    return 0.
+  end.
+end
+
+function cmd_export(db as Db) as Func
+  return function(args as CliArgs) as Int
+    print(JSON.stringify({"tasks": all_tasks(db), "summary": summary(db)})).
+    return 0.
+  end.
+end
+
+function cmd_seed(db as Db) as Func
+  return function(args as CliArgs) as Int
+    if orm.count(db, "tasks") > 0 then
+      print("tasks already present; nothing to seed.").
+      return 0.
+    end
+    add_task(db, "Review the verifier dataflow pass", "high", "compiler", "2026-01-05", "Check the stack-height merge at loop headers").
+    add_task(db, "Write the database page-format notes", "normal", "docs", "2026-01-12", "").
+    add_task(db, "Fix the flaky HTTP timeout test", "high", "runtime", "2025-12-01", "Reproduces on slow CI only").
+    add_task(db, "Add a CSV export to the analytics project", "low", "ecosystem", "", "").
+    add_task(db, "Ship the 0.1 announcement", "normal", "community", "2026-02-01", "").
+    complete(db, 4).
+    print("seeded 5 tasks.").
+    return 0.
+  end.
+end
+
+function build(db as Db) as CliApp
+  let a as CliApp be cli.app("task", "1.0.0", "A POORIA task tracker with projects, priorities, due dates and statistics.").
+  cli.command(a, "add", "Add a task", cmd_add(db)).
+  cli.command(a, "list", "List tasks (--open, --done, --project, --priority, --overdue, --json)", cmd_list(db)).
+  cli.command(a, "done", "Mark a task complete", cmd_done(db)).
+  cli.command(a, "remove", "Delete a task", cmd_remove(db)).
+  cli.command(a, "show", "Show one task as JSON", cmd_show(db)).
+  cli.command(a, "stats", "Print counters", cmd_stats(db)).
+  cli.command(a, "export", "Dump every task as JSON", cmd_export(db)).
+  cli.command(a, "seed", "Install the demo tasks", cmd_seed(db)).
+  cli.example(a, "TASK_ARGS=\"add 'Write the docs' --priority high\" por run projects/task-manager/src/main.pooria").
+  cli.example(a, "TASK_ARGS=\"list --open --json\" por run projects/task-manager/src/main.pooria").
+  return a.
+end
+
+function run_line(db as Db, line as Text) as Int
+  return cli.run(build(db), cli.words(line)).
+end
+
+# Open the store through this module so that the DB handle and every read
+# in this program come from one module graph. POORIA 0.1 keeps module state
+# per module instance, and reaching the same DB module through two different
+# import chains gives two instances that do not share caches (see
+# docs/GAP-AUDIT.md). Keeping DB.open here is the fix that makes consecutive
+# `por run` invocations see each other's data.
+function open_store(path as Text) as Db
+  return DB.open(path).
+end
+
+function close_store(db as Db) as Void
+  DB.close(db).
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-task-schema", "up": function() as Void
+      schema.define(db, "tasks", TASK_SPEC).
+      schema.define(db, "meta", {"seq": {"type": "int"}}).
+    end}
+  ]).
+end

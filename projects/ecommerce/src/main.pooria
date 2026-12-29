@@ -1,0 +1,20 @@
+# Entry point for the POORIA Supply storefront.
+#
+#   por run projects/ecommerce/src/main.pooria
+#   open http://localhost:8084/
+#   customer@example.com / PooriaDemo2026   (shop:buy)
+#   admin@example.com    / PooriaDemo2026   (shop:buy + shop:admin)
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Supply (e-commerce)",
+  "port": 8084,
+  "db_path": "./data/ecommerce.db"
+}).
+
+let db be bootstrap.open_db(cfg).
+
+let applied be app.migrate(db).

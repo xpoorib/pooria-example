@@ -1,0 +1,113 @@
+# Forum tests: threads, replies, one-vote scoring, locking, pinning, search
+# and the moderator permission boundary.
+
+use Strings.
+use Conversion.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be app.open_store(dir + "/forum.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, false).
+
+function member_cookie() as Text
+  return http.login_form(web, "member@example.com", "PooriaDemo2026").
+end
+
+function mod_cookie() as Text
+  return http.login_form(web, "mod@example.com", "PooriaDemo2026").
+end
+
+let s be testkit.suite("forum").
+
+testkit.test(s, "the index lists seeded threads with the pinned one first", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "Welcome to the POORIA forum", "pinned thread listed").
+  testkit.contains(http.body(resp), "[pinned]", "pin marker shown").
+  testkit.contains(http.body(resp), "How do you structure", "second thread listed").
+end).
+
+testkit.test(s, "search narrows the list", function() as Void
+  let hit be http.get(web, "/?q=structure").
+  testkit.contains(http.body(hit), "How do you structure", "hit").
+  testkit.falsity(Strings.contains(http.body(hit), "Welcome to the POORIA forum"), "non-hit excluded").
+end).
+
+testkit.test(s, "creating a thread requires a session and a valid body", function() as Void
+  let anonymous be http.submit(web, "/new", {"title": "No session", "body": "This should not be stored anywhere."}, "").
+  testkit.equal_int(http.status(anonymous), 302, "redirect to login").
+  let cookie as Text be member_cookie().
+  let token as Text be http.csrf_token(web, "/new", cookie).
+  let short as Map[Any, Any] be http.submit(web, "/new", {"_csrf": token, "title": "tiny", "body": "too short"}, cookie).
+  testkit.equal_int(http.status(short), 200, "validation page").
+  testkit.contains(http.body(short), "must be at least", "explains the problem").
+  let ok as Map[Any, Any] be http.submit(web, "/new", {"_csrf": token, "title": "Relative imports in practice", "body": "Here is how I lay out a project with three modules and shared helpers.", "tags": "modules, architecture"}, cookie).
+  testkit.equal_int(http.status(ok), 302, "created").
+  testkit.contains(http.header(ok, "location"), "/t/relative-imports-in-practice", "redirect to the new thread").
+end).
+
+testkit.test(s, "replying appends a post in creation order", function() as Void
+  let cookie as Text be member_cookie().
+  let token as Text be http.csrf_token(web, "/t/relative-imports-in-practice", cookie).
+  let resp be http.submit(web, "/t/relative-imports-in-practice/reply", {"_csrf": token, "body": "I keep framework modules in one directory."}, cookie).
+  testkit.equal_int(http.status(resp), 302, "redirect").
+  let thread as Map[Any, Any] be app.thread_by_slug(db, "relative-imports-in-practice").
+  let posts as List[Any] be app.replies_for(db, values.text_of(thread, "id", "")).
+  testkit.equal_int(len(posts), 1, "one reply stored").
+  testkit.contains(http.body(http.get(web, "/t/relative-imports-in-practice")), "I keep framework modules", "reply rendered").
+end).
+
+testkit.test(s, "a member can vote once and change their vote", function() as Void
+  let cookie as Text be member_cookie().
+  let token as Text be http.csrf_token(web, "/t/relative-imports-in-practice", cookie).
+  http.submit(web, "/t/relative-imports-in-practice/vote/up", {"_csrf": token}, cookie).
+  let thread as Map[Any, Any] be app.thread_by_slug(db, "relative-imports-in-practice").
+  let id as Text be values.text_of(thread, "id", "").
+  testkit.equal_int(app.vote_score(db, id), 1, "one upvote").
+  http.submit(web, "/t/relative-imports-in-practice/vote/up", {"_csrf": token}, cookie).
+  testkit.equal_int(app.vote_score(db, id), 1, "a second upvote replaces the first").
+  http.submit(web, "/t/relative-imports-in-practice/vote/down", {"_csrf": token}, cookie).
+  testkit.equal_int(app.vote_score(db, id), -1, "vote flipped").
+end).
+
+testkit.test(s, "only moderators can pin and lock, and locking stops replies", function() as Void
+  let member as Text be member_cookie().
+  let member_token as Text be http.csrf_token(web, "/t/relative-imports-in-practice", member).
+  let denied as Map[Any, Any] be http.submit(web, "/t/relative-imports-in-practice/moderate", {"_csrf": member_token, "action": "toggle_lock"}, member).
+  testkit.equal_int(http.status(denied), 403, "member forbidden").
+  let mod as Text be mod_cookie().
+  let mod_token as Text be http.csrf_token(web, "/t/relative-imports-in-practice", mod).
+  let locked as Map[Any, Any] be http.submit(web, "/t/relative-imports-in-practice/moderate", {"_csrf": mod_token, "action": "toggle_lock"}, mod).
+  testkit.equal_int(http.status(locked), 302, "moderator locked the thread").
+  let reply as Map[Any, Any] be http.submit(web, "/t/relative-imports-in-practice/reply", {"_csrf": mod_token, "body": "This must be refused."}, mod).
+  testkit.equal_int(http.status(reply), 200, "reply refused").
+  testkit.contains(http.body(reply), "locked", "explains the lock").
+  let thread as Map[Any, Any] be app.thread_by_slug(db, "relative-imports-in-practice").
+  testkit.equal_bool(values.bool_of(thread, "locked", false), true, "lock persisted").
+end).
+
+testkit.test(s, "pinning moves a thread to the top of the index", function() as Void
+  let mod as Text be mod_cookie().
+  let token as Text be http.csrf_token(web, "/t/relative-imports-in-practice", mod).
+  http.submit(web, "/t/relative-imports-in-practice/moderate", {"_csrf": token, "action": "toggle_pin"}, mod).
+  let ordered as List[Any] be app.ordered_threads(db).
+  let first as Map[Any, Any] be Conversion.expect_map(ordered[0]).
+  testkit.equal_bool(values.bool_of(first, "pinned", false), true, "first entry is pinned").
+end).
+
+testkit.test(s, "an unknown thread is a 404", function() as Void
+  let resp be http.get(web, "/t/not-a-real-thread").
+  testkit.equal_int(http.status(resp), 404, "404").
+end).
+
+testkit.finish(s).
+app.close_store(db).
+Files.remove_all(dir).

@@ -1,0 +1,318 @@
+# POORIA API - a REST router, middleware kit and OpenAPI writer on top of
+# the standard-library Web and API modules.
+#
+# The router records documentation metadata as routes are registered, so
+# the served OpenAPI document is generated from the same declarations that
+# serve traffic: it cannot drift from the implementation the way a
+# hand-written spec does.
+#
+# Middleware order is explicit and fixed by router():
+#   1. request logging        (outermost; sees every response)
+#   2. request id             (echoes x-request-id)
+#   3. error mapping          (auth 401/403, validation 400, JSON 400)
+#   4. rate limiting          (per client, in memory)
+# Route-level scopes are enforced inside the wrapped handler, so an
+# unprotected route is protected only by being registered without a scope.
+
+use Web.
+use API.
+use JSON.
+use Conversion.
+use Collections.
+use Strings.
+use Time.
+use Math.
+use "../core/values".
+use "../core/random".
+use "../auth/guard".
+use "../orm/query".
+use "../web/html".
+
+type ApiRouter {
+  app as Map[Any, Any],
+  routes as List[Any],
+  title as Text,
+  version as Text,
+  description as Text,
+  secret as Text,
+  log as Bool
+}
+
+# Bucket used by rate_limit(): name -> {"window": Int, "counts": Map}
+let LIMITS as Map[Any, Any] be {}.
+
+function request_id_middleware() as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    let rid as Text be "".
+    if Collections.has(req.headers, "x-request-id") then
+      set rid to req.headers["x-request-id"].
+    end
+    if rid == "" or Strings.length(rid) > 80 then
+      set rid to random.hex(8).
+    end
+    set req.headers["x-request-id"] to rid.
+    let resp as Map[Any, Any] be Conversion.expect_map(next(req)).
+    return Web.add_header(resp, "x-request-id", rid).
+  end.
+end
+
+function logger_middleware() as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    let started be Time.clock().
+    let resp as Map[Any, Any] be Conversion.expect_map(next(req)).
+    let status as Int be values.int_of(resp, "status", 500).
+    let elapsed be Time.elapsed(started) * 1000.0.
+    print(req.method + " " + req.path + " -> " + to_text(status) + " (" + to_text(Math.round(elapsed)) + " ms)").
+    return resp.
+  end.
+end
+
+function client_key(req as Request) as Text
+  if Collections.has(req.headers, "x-forwarded-for") then
+    let raw as Text be req.headers["x-forwarded-for"].
+    return Strings.trim(Conversion.expect_text(Strings.split(raw, ",")[0])).
+  end
+  if Collections.has(req.headers, "x-real-ip") then
+    return req.headers["x-real-ip"].
+  end
+  return "direct".
+end
+
+# Fixed-window rate limiter: at most `limit` requests per `window_ms` per
+# client. State is per process and intentionally simple; docs/api.md notes
+# the limits of an in-memory limiter.
+function rate_limit_middleware(name as Text, limit as Int, window_ms as Int) as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    let now be values.now_ms().
+    let bucket as Map[Any, Any] be {}.
+    if Collections.has(LIMITS, name) then
+      set bucket to Conversion.expect_map(LIMITS[name]).
+    else
+      set bucket to {"window": now, "counts": {}}.
+    end
+    if now - values.int_of(bucket, "window", now) >= window_ms then
+      set bucket["window"] to now.
+      set bucket["counts"] to {}.
+    end
+    let counts as Map[Any, Any] be values.map_of(bucket, "counts").
+    let who as Text be client_key(req).
+    let used as Int be 0.
+    if Collections.has(counts, who) then
+      set used to Conversion.expect_int(counts[who]).
+    end
+    if used >= limit then
+      let resp as Map[Any, Any] be API.fail(429, "rate_limited", "too many requests; retry later").
+      return Web.add_header(resp, "retry-after", to_text(window_ms / 1000)).
+    end
+    set counts[who] to used + 1.
+    set bucket["counts"] to counts.
+    set LIMITS[name] to bucket.
+    return Conversion.expect_map(next(req)).
+  end.
+end
+
+# Build a router with the standard middleware stack.
+# options: title, version, description, secret, log (Bool), rate (Int)
+function router(options as Map[Any, Any]) as ApiRouter
+  let app as Map[Any, Any] be Web.app().
+  let logs as Bool be values.bool_of(options, "log", true).
+  if logs then
+    Web.middleware(app, logger_middleware()).
+  end
+  Web.middleware(app, request_id_middleware()).
+  Web.middleware(app, guard.errors()).
+  let rate as Int be values.int_of(options, "rate", 0).
+  if rate > 0 then
+    Web.middleware(app, rate_limit_middleware(values.text_of(options, "title", "api"), rate, 60000)).
+  end
+  return ApiRouter {
+    app: app,
+    routes: [],
+    title: values.text_of(options, "title", "POORIA API"),
+    version: values.text_of(options, "version", "1.0.0"),
+    description: values.text_of(options, "description", "A POORIA REST API."),
+    secret: values.text_of(options, "secret", ""),
+    log: logs
+  }.
+end
+
+# Register a route. `scope` == "" means public. Docs metadata is recorded.
+function route(r as ApiRouter, method as Text, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  let wrapped be function(req as Request) as Map[Any, Any]
+    if scope != "" then
+      guard.require(req, r.secret, scope).
+    end
+    return Conversion.expect_map(handler(req)).
+  end.
+  Web.route(r.app, method, path, wrapped).
+  Collections.push(r.routes, {"method": method, "path": path, "summary": summary, "scope": scope}).
+end
+
+function get(r as ApiRouter, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  route(r, "GET", path, summary, scope, handler).
+end
+
+function post(r as ApiRouter, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  route(r, "POST", path, summary, scope, handler).
+end
+
+function put(r as ApiRouter, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  route(r, "PUT", path, summary, scope, handler).
+end
+
+function patch(r as ApiRouter, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  route(r, "PATCH", path, summary, scope, handler).
+end
+
+function del(r as ApiRouter, path as Text, summary as Text, scope as Text, handler as Func) as Void
+  route(r, "DELETE", path, summary, scope, handler).
+end
+
+# Serve a statically mounted directory (assets) under a URL prefix.
+function static(r as ApiRouter, prefix as Text, dir as Text) as Void
+  Web.mount_static(r.app, prefix, dir).
+end
+
+# ---- response helpers ----------------------------------------------------
+
+# Paginated list envelope built from the request's query string.
+# searchable lists the fields `?q=` searches.
+function list_response(req as Request, docs as List[Any], searchable as List[Any]) as Map[Any, Any]
+  let plan as Map[Any, Any] be query.parse_params(req.query).
+  let page as Map[Any, Any] be query.run(docs, plan, searchable).
+  let meta as Map[Any, Any] be {
+    "page": values.int_of(page, "page", 1),
+    "per_page": values.int_of(page, "per_page", 20),
+    "total": values.int_of(page, "total", 0),
+    "pages": values.int_of(page, "pages", 0)
+  }.
+  return API.ok({"items": page["items"], "meta": meta}).
+end
+
+# 404 in the JSON envelope for paths under `prefix`, HTML elsewhere.
+function json_not_found_middleware(prefix as Text) as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    let resp as Map[Any, Any] be Conversion.expect_map(next(req)).
+    if values.int_of(resp, "status", 200) == 404 and Strings.starts_with(req.path, prefix) then
+      return API.not_found("no route for " + req.method + " " + req.path).
+    end
+    return resp.
+  end.
+end
+
+# Register JSON 404 responses for unmatched paths under `prefix`, up to
+# `max_depth` segments. Web.dispatch returns its own 404 without running
+# middleware when no pattern matches, so this explicit fallback is the way
+# to keep an API's error envelope consistent. Trade-off (documented in
+# docs/api.md): a wrong-method call under the prefix yields this JSON 404
+# instead of Web's 405, because the fallback pattern matches first.
+function fallback(r as ApiRouter, prefix as Text, max_depth as Int) as Void
+  let methods as List[Any] be ["GET", "POST", "PUT", "PATCH", "DELETE"].
+  for m in methods do
+    for depth from 1 to max_depth do
+      let pattern as Text be prefix.
+      for i from 0 to depth - 1 do
+        set pattern to pattern + "/:p" + to_text(i).
+      end
+      Web.route(r.app, Conversion.expect_text(m), pattern, function(req as Request) as Map[Any, Any]
+        return API.not_found("no route for " + req.method + " " + req.path).
+      end).
+    end
+  end
+end
+
+function health(r as ApiRouter) as Void
+  get(r, "/healthz", "Liveness probe", "", function(req as Request) as Map[Any, Any]
+    return API.ok({"status": "ok", "service": r.title, "time": values.iso_now()}).
+  end).
+end
+
+# ---- OpenAPI -------------------------------------------------------------
+
+# OpenAPI describes a templated path as /items/{id}; POORIA route patterns
+# spell the same segment :id, so translate before publishing the document.
+function openapi_path(path as Text) as Text
+  let parts as List[Any] be Strings.split(path, "/").
+  let out as List[Any] be [].
+  for p in parts do
+    let seg as Text be Conversion.expect_text(p).
+    if Strings.starts_with(seg, ":") then
+      set seg to "{" + Strings.slice(seg, 1, Strings.length(seg)) + "}".
+    end
+    Collections.push(out, seg).
+  end
+  return Strings.join(out, "/").
+end
+
+function openapi_paths(r as ApiRouter) as Map[Any, Any]
+  let paths as Map[Any, Any] be {}.
+  for entry in r.routes do
+    let e as Map[Any, Any] be Conversion.expect_map(entry).
+    let path as Text be openapi_path(values.text_of(e, "path", "/")).
+    let method as Text be Strings.lower(values.text_of(e, "method", "get")).
+    if not Collections.has(paths, path) then
+      set paths[path] to {}.
+    end
+    let ops as Map[Any, Any] be Conversion.expect_map(paths[path]).
+    let scope as Text be values.text_of(e, "scope", "").
+    let op as Map[Any, Any] be {
+      "summary": values.text_of(e, "summary", ""),
+      "responses": {
+        "200": {"description": "Success"},
+        "400": {"description": "Validation error"},
+        "401": {"description": "Missing or invalid credentials"}
+      }
+    }.
+    if scope != "" then
+      set op["security"] to [{"bearerAuth": []}].
+      set op["x-required-scope"] to scope.
+    end
+    set ops[method] to op.
+  end
+  return paths.
+end
+
+function openapi(r as ApiRouter) as Map[Any, Any]
+  return {
+    "openapi": "3.0.3",
+    "info": {
+      "title": r.title,
+      "version": r.version,
+      "description": r.description
+    },
+    "servers": [{"url": "/"}],
+    "paths": openapi_paths(r),
+    "components": {
+      "securitySchemes": {
+        "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
+      }
+    }
+  }.
+end
+
+# Register /openapi.json and a human-readable /api/docs page.
+function install_docs(r as ApiRouter) as Void
+  get(r, "/openapi.json", "OpenAPI document", "", function(req as Request) as Map[Any, Any]
+    return Web.json(200, openapi(r)).
+  end).
+  get(r, "/api/docs", "Endpoint index (HTML)", "", function(req as Request) as Map[Any, Any]
+    let rows as List[Any] be [].
+    for entry in r.routes do
+      let e as Map[Any, Any] be Conversion.expect_map(entry).
+      let scope as Text be values.text_of(e, "scope", "").
+      let scope_cell as Text be "public".
+      if scope != "" then
+        set scope_cell to scope.
+      end
+      Collections.push(rows, [
+        values.text_of(e, "method", ""),
+        {"html": "<span class=\"mono\">" + html.escape(values.text_of(e, "path", "")) + "</span>"},
+        values.text_of(e, "summary", ""),
+        scope_cell
+      ]).
+    end
+    let content as Text be html.h1(r.title + " API", r.description) + html.table(["Method", "Path", "Summary", "Scope"], rows).
+    set content to content + "<p class=\"muted\">Machine-readable description: <a href=\"/openapi.json\">/openapi.json</a></p>".
+    return Web.html(html.page({"title": "API docs", "site": r.title, "who": "developer"}, content)).
+  end).
+end

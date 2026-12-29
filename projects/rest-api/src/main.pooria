@@ -1,0 +1,29 @@
+# Entry point: configure, open the database, apply migrations, seed demo
+# data once, then serve.
+#
+#   por run projects/rest-api/src/main.pooria
+#
+# Environment: PORT, DB_PATH, APP_SECRET, HOST, POORIA_ENV (see
+# frameworks/stack/bootstrap.pooria for the precedence rules).
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "domain".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Device Inventory API",
+  "port": 8080,
+  "db_path": "./data/rest-api.db"
+}).
+let db be bootstrap.open_db(cfg).
+let applied be domain.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if domain.seed(db) then
+  print("[seed] demo users created: admin@example.com / operator@example.com / viewer@example.com").
+  print("[seed] password for all demo users: PooriaDemo2026").
+end
+let r be app.build(db, cfg.secret, true).
+bootstrap.serve(r.app, cfg, "OpenAPI: " + cfg.base_url + "/openapi.json | docs: " + cfg.base_url + "/api/docs").

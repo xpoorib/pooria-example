@@ -1,0 +1,145 @@
+# A tiny test harness for POORIA programs.
+#
+# `por test` already runs every *_test.pooria file and fails on an uncaught
+# error, which is enough for a single assertion. Testkit adds named cases,
+# isolation between them (one failure does not stop the suite), readable
+# output, timing and a summary. A failing suite calls IO.die, so the exit
+# code that `por test` sees is non-zero - no test is silently skipped.
+#
+# Usage:
+#   use "../../frameworks/testing/testkit".
+#   let s be testkit.suite("orm").
+#   testkit.test(s, "insert then get", function() as Void
+#     ...
+#     testkit.equal_text(doc["title"], "x", "title round-trips").
+#   end).
+#   testkit.finish(s).
+
+use IO.
+use Strings.
+use Conversion.
+use Collections.
+use Time.
+use Math.
+
+type TestSuite {
+  name as Text,
+  cases as List[Any],
+  failures as Int,
+  passes as Int,
+  started as Num
+}
+
+function suite(name as Text) as TestSuite
+  return TestSuite { name: name, cases: [], failures: 0, passes: 0, started: Time.clock() }.
+end
+
+function test(s as TestSuite, name as Text, body as Func) as Void
+  Collections.push(s.cases, {"name": name, "body": body}).
+end
+
+function run(s as TestSuite) as Int
+  print("== " + s.name).
+  for entry in s.cases do
+    let m as Map[Any, Any] be Conversion.expect_map(entry).
+    let name as Text be Conversion.expect_text(m["name"]).
+    let body as Func be Conversion.expect_func(m["body"]).
+    let started be Time.clock().
+    let failure as Text be "".
+    attempt
+      body().
+    rescue e as Error
+      set failure to e.kind + ": " + e.message.
+    end
+    let ms as Int be Math.round(Time.elapsed(started) * 1000.0).
+    if failure == "" then
+      set s.passes to s.passes + 1.
+      print("  ok    " + name + " (" + to_text(ms) + " ms)").
+    else
+      set s.failures to s.failures + 1.
+      print("  FAIL  " + name + " (" + to_text(ms) + " ms)").
+      print("        " + failure).
+    end
+  end
+  let total as Int be s.passes + s.failures.
+  print("  " + to_text(s.passes) + "/" + to_text(total) + " passed in " + to_text(Math.round(Time.elapsed(s.started) * 1000.0)) + " ms").
+  return s.failures.
+end
+
+# Run the suite and exit non-zero when anything failed.
+function finish(s as TestSuite) as Void
+  let failures as Int be run(s).
+  if failures > 0 then
+    IO.die(to_text(failures) + " test case(s) failed in suite " + s.name).
+  end
+end
+
+# ---- assertions ----------------------------------------------------------
+
+function fail_with(message as Text) as Void
+  raise "assertion failed: " + message.
+end
+
+function truth(condition as Bool, message as Text) as Void
+  if not condition then
+    fail_with(message).
+  end
+end
+
+function falsity(condition as Bool, message as Text) as Void
+  if condition then
+    fail_with(message).
+  end
+end
+
+function equal_int(actual as Int, expected as Int, message as Text) as Void
+  if actual != expected then
+    fail_with(message + " (expected " + to_text(expected) + ", got " + to_text(actual) + ")").
+  end
+end
+
+function equal_text(actual as Text, expected as Text, message as Text) as Void
+  if actual != expected then
+    fail_with(message + " (expected \"" + expected + "\", got \"" + actual + "\")").
+  end
+end
+
+function equal_bool(actual as Bool, expected as Bool, message as Text) as Void
+  if actual != expected then
+    fail_with(message + " (expected " + to_text(expected) + ", got " + to_text(actual) + ")").
+  end
+end
+
+function contains(haystack as Text, needle as Text, message as Text) as Void
+  if not Strings.contains(haystack, needle) then
+    fail_with(message + " (expected to contain \"" + needle + "\")").
+  end
+end
+
+function near(actual as Num, expected as Num, tolerance as Num, message as Text) as Void
+  let diff as Num be actual - expected.
+  if diff < 0.0 then
+    set diff to 0.0 - diff.
+  end
+  if diff > tolerance then
+    fail_with(message + " (expected " + to_text(expected) + " +/- " + to_text(tolerance) + ", got " + to_text(actual) + ")").
+  end
+end
+
+# Assert that calling `body` raises an error whose message contains `fragment`.
+function raises(body as Func, fragment as Text, message as Text) as Void
+  let raised be false.
+  let seen as Text be "".
+  attempt
+    body().
+  rescue e as Error
+    set raised to true.
+    set seen to e.message.
+  end
+  if not raised then
+    fail_with(message + " (expected an error, none was raised)").
+  end
+  if fragment != "" and not Strings.contains(seen, fragment) then
+    fail_with(message + " (error message \"" + seen + "\" does not contain \"" + fragment + "\")").
+  end
+end

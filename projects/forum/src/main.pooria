@@ -1,0 +1,24 @@
+# Entry point for the forum.
+#
+#   por run projects/forum/src/main.pooria
+#   open http://localhost:8087/
+#   member@example.com / mod@example.com / admin@example.com  (PooriaDemo2026)
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Forum",
+  "port": 8087,
+  "db_path": "./data/forum.db"
+}).
+let db be app.open_store(cfg.db_path).
+let applied be app.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if app.seed(db) then
+  print("[seed] demo threads and three accounts installed (password PooriaDemo2026)").
+end
+bootstrap.serve(app.build(db, true), cfg, "Forum: " + cfg.base_url + "/").

@@ -1,0 +1,199 @@
+# Device-inventory domain for the REST API project: role table, request
+# specs, users, audit trail and demo seed data.
+#
+# The role table is application policy (data), not framework policy: the
+# RBAC framework only knows how to match scopes.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/core/random".
+use "../../../frameworks/validation/validate".
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["devices:read", "devices:write", "sites:read", "sites:write", "users:read", "audit:read"],
+  "operator": ["devices:read", "devices:write", "sites:read"],
+  "viewer": ["devices:read", "sites:read"]
+}.
+
+let DEVICE_STATUSES as List[Any] be ["online", "offline", "maintenance", "retired"].
+
+let DEVICE_SPEC as Map[Any, Any] be {
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 80, "trim": true},
+  "serial": {"required": true, "type": "text", "min_len": 4, "max_len": 40, "trim": true},
+  "site": {"required": true, "type": "text", "min_len": 2, "max_len": 60, "trim": true},
+  "status": {"required": true, "type": "text", "one_of": DEVICE_STATUSES},
+  "firmware": {"type": "text", "max_len": 32, "trim": true},
+  "notes": {"type": "text", "max_len": 500, "trim": true},
+  "tags": {"type": "list", "max_items": 8}
+}.
+
+let SITE_SPEC as Map[Any, Any] be {
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 60, "trim": true},
+  "region": {"required": true, "type": "text", "min_len": 2, "max_len": 40, "trim": true},
+  "timezone": {"type": "text", "max_len": 40, "trim": true}
+}.
+
+let USER_SPEC as Map[Any, Any] be {
+  "email": {"required": true, "type": "text", "email": true, "max_len": 120, "trim": true},
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 80, "trim": true},
+  "password": {"required": true, "type": "text", "password": true, "max_len": 200},
+  "roles": {"required": true, "type": "list", "max_items": 4}
+}.
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+# Create a user with a hashed password. Returns the stored document
+# (without the password hash).
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  let unknown as List[Any] be rbac.unknown_roles(ROLES, roles).
+  if len(unknown) > 0 then
+    raise "API: unknown role: " + Conversion.expect_text(unknown[0]).
+  end
+  let lower_email as Text be Strings.lower(email).
+  if len(user_by_email(db, lower_email)) > 0 then
+    raise "API: a user with that email already exists".
+  end
+  let problems as List[Any] be validate.password_errors(secret_text).
+  if len(problems) > 0 then
+    raise "API: password " + Conversion.expect_text(problems[0]).
+  end
+  let doc as Map[Any, Any] be {
+    "email": lower_email,
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16)
+  }.
+  let saved as Map[Any, Any] be orm.put(db, "users", doc).
+  return {"id": values.text_of(saved, "id", ""), "email": lower_email, "name": name, "roles": roles}.
+end
+
+# Append one audit record. Audit writes never fail a request: a missing
+# audit row is better than a failed login.
+function audit(db as Db, action as Text, subject as Text, detail as Text, ok as Bool) as Void
+  attempt
+    orm.put(db, "audit", {
+      "action": action,
+      "subject": subject,
+      "detail": detail,
+      "ok": ok,
+      "at": values.iso_now()
+    }).
+  rescue e as Error
+    return.
+  end
+end
+
+function device_stats(db as Db) as Map[Any, Any]
+  let docs as List[Any] be orm.all(db, "devices").
+  let online be 0.
+  let maintenance be 0.
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let status as Text be values.text_of(doc, "status", "").
+    if status == "online" then
+      set online to online + 1.
+    end
+    if status == "maintenance" then
+      set maintenance to maintenance + 1.
+    end
+  end
+  return {
+    "total": len(docs),
+    "online": online,
+    "maintenance": maintenance,
+    "by_status": values.count_by(docs, "status"),
+    "by_site": values.count_by(docs, "site")
+  }.
+end
+
+# ---- schema + seed -------------------------------------------------------
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-declare-devices", "up": function() as Void
+      schema.define(db, "devices", DEVICE_SPEC).
+      schema.define(db, "sites", SITE_SPEC).
+      schema.define(db, "users", USER_SPEC).
+      schema.define(db, "audit", {"action": {"type": "text"}, "subject": {"type": "text"}}).
+    end}
+  ]).
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  create_user(db, "admin@example.com", "Ada Admin", "PooriaDemo2026", ["admin"]).
+  create_user(db, "operator@example.com", "Ola Operator", "PooriaDemo2026", ["operator"]).
+  create_user(db, "viewer@example.com", "Vic Viewer", "PooriaDemo2026", ["viewer"]).
+  return true.
+end
+
+function seed_sites(db as Db) as Bool
+  if orm.count(db, "sites") > 0 then
+    return false.
+  end
+  orm.put(db, "sites", {"name": "London Docklands", "region": "eu-west", "timezone": "Europe/London"}).
+  orm.put(db, "sites", {"name": "Rotterdam Port", "region": "eu-north", "timezone": "Europe/Amsterdam"}).
+  orm.put(db, "sites", {"name": "Austin Campus", "region": "us-south", "timezone": "America/Chicago"}).
+  return true.
+end
+
+function seed_devices(db as Db) as Bool
+  if orm.count(db, "devices") > 0 then
+    return false.
+  end
+  let rows as List[Any] be [
+    ["Gateway A1", "GW-1001", "London Docklands", "online", "2.4.1"],
+    ["Gateway A2", "GW-1002", "London Docklands", "online", "2.4.1"],
+    ["Sensor Pod 7", "SP-2007", "London Docklands", "maintenance", "2.3.9"],
+    ["Sensor Pod 8", "SP-2008", "London Docklands", "offline", "2.3.9"],
+    ["Terminal R1", "TR-3001", "Rotterdam Port", "online", "2.4.0"],
+    ["Terminal R2", "TR-3002", "Rotterdam Port", "online", "2.4.0"],
+    ["Crane Controller", "CC-4001", "Rotterdam Port", "online", "2.4.2"],
+    ["Crane Controller", "CC-4002", "Rotterdam Port", "offline", "2.4.2"],
+    ["Access Panel 1", "AP-5001", "Austin Campus", "online", "2.2.7"],
+    ["Access Panel 2", "AP-5002", "Austin Campus", "retired", "2.1.4"],
+    ["Weather Mast", "WM-6001", "Austin Campus", "online", "2.4.2"],
+    ["Backup Gateway", "GW-1099", "Austin Campus", "maintenance", "2.4.0"]
+  ].
+  let i be 0.
+  for row in rows do
+    let r as List[Any] be Conversion.expect_list(row).
+    let tags as List[Any] be ["inventory"].
+    if i % 3 == 0 then
+      Collections.push(tags, "edge").
+    end
+    orm.put(db, "devices", {
+      "name": Conversion.expect_text(r[0]),
+      "serial": Conversion.expect_text(r[1]),
+      "site": Conversion.expect_text(r[2]),
+      "status": Conversion.expect_text(r[3]),
+      "firmware": Conversion.expect_text(r[4]),
+      "tags": tags
+    }).
+    set i to i + 1.
+  end
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let users_created as Bool be seed_users(db).
+  let sites_created as Bool be seed_sites(db).
+  let devices_created as Bool be seed_devices(db).
+  return users_created or sites_created or devices_created.
+end

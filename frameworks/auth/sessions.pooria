@@ -1,0 +1,173 @@
+# Server-side sessions: an opaque session id mapped to a subject, scopes
+# and an expiry, kept in this process. Sessions can be revoked instantly
+# (unlike bearer tokens) and are lost on restart - use token.sign() when a
+# stateless credential is wanted.
+#
+# The store is a plain POORIA map guarded by explicit expiry checks; the
+# POORIA Web server is single-threaded and sequential, so no locking is
+# required inside one process. This is documented rather than hidden: a
+# multi-process deployment needs a shared store (for example the PooriaDB
+# module) and that is not implemented here.
+
+use Time.
+use Strings.
+use Collections.
+use Conversion.
+use Web.
+use "../core/random".
+use "../core/values".
+
+fix COOKIE_NAME be "pooria_sid".
+
+# sid -> {"subject": Text, "scopes": List[Any], "issued": Int, "expires": Int}
+let STORE as Map[Any, Any] be {}.
+
+
+# Create a session for a subject with scopes; ttl_seconds must be > 0.
+
+# Session data for a live session, or {} when absent/expired.
+
+
+# Extend an existing session; returns false when it is gone.
+
+
+# Drop every expired session; returns how many were removed.
+
+# Destroy every session of a subject (used by "log out everywhere").
+
+
+# ---- cookies -------------------------------------------------------------
+
+# Set-Cookie value for a session id. `secure` adds the Secure attribute;
+# it should be true whenever the request arrived over TLS.
+
+# Set-Cookie value that clears the session cookie.
+
+# Session id carried by the request's Cookie header, or "".
+
+function now_seconds() as Int
+  return Time.now() / 1000.
+end
+
+function purge() as Int
+  let now be now_seconds().
+  let dead as List[Any] be [].
+  for sid in Collections.keys(STORE) do
+    let s as Map[Any, Any] be Conversion.expect_map(STORE[sid]).
+    if Conversion.expect_int(s["expires"]) <= now then
+      Collections.push(dead, sid).
+    end
+  end
+  for sid in dead do
+    Collections.remove(STORE, Conversion.expect_text(sid)).
+  end
+  return len(dead).
+end
+
+function create(subject as Text, scopes as List[Any], ttl_seconds as Int) as Text
+  if subject == "" then
+    raise "session: subject is required".
+  end
+  if ttl_seconds < 1 then
+    raise "session: ttl must be positive".
+  end
+  purge().
+  let sid be random.token(32).
+  let issued be now_seconds().
+  set STORE[sid] to {
+    "subject": subject,
+    "scopes": scopes,
+    "issued": issued,
+    "expires": issued + ttl_seconds,
+    "csrf": random.token(24)
+  }.
+  return sid.
+end
+
+function get(sid as Text) as Map[Any, Any]
+  if sid == "" or not Collections.has(STORE, sid) then
+    return {}.
+  end
+  let s as Map[Any, Any] be Conversion.expect_map(STORE[sid]).
+  if Conversion.expect_int(s["expires"]) <= now_seconds() then
+    Collections.remove(STORE, sid).
+    return {}.
+  end
+  return s.
+end
+
+function valid(sid as Text) as Bool
+  return len(get(sid)) > 0.
+end
+
+function touch(sid as Text, ttl_seconds as Int) as Bool
+  let s as Map[Any, Any] be get(sid).
+  if len(s) == 0 then
+    return false.
+  end
+  set s["expires"] to now_seconds() + ttl_seconds.
+  set STORE[sid] to s.
+  return true.
+end
+
+function destroy(sid as Text) as Bool
+  if not Collections.has(STORE, sid) then
+    return false.
+  end
+  Collections.remove(STORE, sid).
+  return true.
+end
+
+function destroy_subject(subject as Text) as Int
+  let gone as List[Any] be [].
+  for sid in Collections.keys(STORE) do
+    let s as Map[Any, Any] be Conversion.expect_map(STORE[sid]).
+    if Conversion.expect_text(s["subject"]) == subject then
+      Collections.push(gone, sid).
+    end
+  end
+  for sid in gone do
+    Collections.remove(STORE, Conversion.expect_text(sid)).
+  end
+  return len(gone).
+end
+
+# CSRF token bound to a live session ("" when the session is gone).
+function csrf(sid as Text) as Text
+  let s as Map[Any, Any] be get(sid).
+  if len(s) == 0 then
+    return "".
+  end
+  return values.text_of(s, "csrf", "").
+end
+
+function count() as Int
+  purge().
+  return len(STORE).
+end
+
+function cookie(sid as Text, ttl_seconds as Int, secure as Bool) as Text
+  let v as Text be COOKIE_NAME + "=" + sid + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + to_text(ttl_seconds).
+  if secure then
+    set v to v + "; Secure".
+  end
+  return v.
+end
+
+function clear_cookie() as Text
+  return COOKIE_NAME + "=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".
+end
+
+function sid_from(req as Request) as Text
+  if not Collections.has(req.headers, "cookie") then
+    return "".
+  end
+  let raw as Text be req.headers["cookie"].
+  for part in Strings.split(raw, ";") do
+    let piece as Text be Strings.trim(Conversion.expect_text(part)).
+    if Strings.starts_with(piece, COOKIE_NAME + "=") then
+      return Strings.slice(piece, Strings.length(COOKIE_NAME) + 1, Strings.length(piece)).
+    end
+  end
+  return "".
+end

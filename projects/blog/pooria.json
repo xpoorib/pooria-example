@@ -1,0 +1,7 @@
+{
+  "name": "blog",
+  "version": "1.0.0",
+  "description": "POORIA Notes (blog)",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

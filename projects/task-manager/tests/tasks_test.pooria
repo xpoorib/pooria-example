@@ -1,0 +1,111 @@
+# Task manager tests: command dispatch, validation, filters, completion,
+# deletion, JSON export and the summary counters.
+
+use JSON.
+use Strings.
+use Conversion.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/cli/cli".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/tasks.db").
+app.migrate(db).
+function run(words_text as Text) as Int
+  return app.run_line(db, words_text).
+end
+
+let s be testkit.suite("task-manager").
+
+testkit.test(s, "cli.words respects quotes", function() as Void
+  let plain as List[Any] be cli.words("add hello --priority high").
+  testkit.equal_int(len(plain), 4, "four tokens").
+  let quoted as List[Any] be cli.words("add 'two words' --project compiler").
+  testkit.equal_text(Conversion.expect_text(quoted[1]), "two words", "single quotes group").
+  let double_quoted as List[Any] be cli.words("add \"three word title\"").
+  testkit.equal_text(Conversion.expect_text(double_quoted[1]), "three word title", "double quotes group").
+end).
+
+testkit.test(s, "adding a task stores it with defaults", function() as Void
+  testkit.equal_int(run("add 'First task'"), 0, "exit code").
+  let tasks as List[Any] be app.all_tasks(db).
+  testkit.equal_int(len(tasks), 1, "one task").
+  let task as Map[Any, Any] be Conversion.expect_map(tasks[0]).
+  testkit.equal_text(values.text_of(task, "priority", ""), "normal", "default priority").
+  testkit.equal_text(values.text_of(task, "project", ""), "inbox", "default project").
+  testkit.equal_bool(values.bool_of(task, "done", false), false, "open").
+end).
+
+testkit.test(s, "flags set priority, project and due date", function() as Void
+  testkit.equal_int(run("add 'Ship the release' --priority high --project community --due 2026-01-15"), 0, "exit").
+  let task as Map[Any, Any] be app.by_seq(db, 2).
+  testkit.equal_text(values.text_of(task, "priority", ""), "high", "priority").
+  testkit.equal_text(values.text_of(task, "project", ""), "community", "project").
+  testkit.equal_text(values.text_of(task, "due", ""), "2026-01-15", "due").
+end).
+
+testkit.test(s, "invalid priority and short titles are refused", function() as Void
+  testkit.equal_int(run("add"), 2, "missing title is a usage error").
+  testkit.equal_int(run("add 'x'"), 1, "one-character title is a data error").
+  testkit.equal_int(run("add 'Bad priority' --priority urgent"), 1, "bad priority is a data error").
+  testkit.equal_int(len(app.all_tasks(db)), 2, "nothing was stored").
+end).
+
+testkit.test(s, "completion and removal report unknown ids", function() as Void
+  testkit.equal_int(run("done 1"), 0, "completed").
+  testkit.equal_bool(values.bool_of(app.by_seq(db, 1), "done", false), true, "marked done").
+  testkit.equal_int(run("done 99"), 1, "unknown id").
+  testkit.equal_int(run("remove 99"), 1, "unknown id on remove").
+  testkit.equal_int(run("remove 2"), 0, "removed").
+  testkit.equal_int(len(app.all_tasks(db)), 1, "one task left").
+end).
+
+testkit.test(s, "filters narrow by state, project, priority and lateness", function() as Void
+  app.add_task(db, "Compiler polishing", "normal", "compiler", "", "").
+  app.add_task(db, "Another high priority item", "high", "inbox", "", "").
+  app.add_task(db, "Long overdue chore", "low", "inbox", "2020-01-01", "").
+  let total as Int be len(app.all_tasks(db)).
+  let done_count as Int be len(app.filtered(db, false, true, "", "", false)).
+  testkit.equal_int(len(app.filtered(db, true, false, "", "", false)), total - done_count, "open only excludes completed work").
+  testkit.truth(len(app.filtered(db, false, false, "compiler", "", false)) >= 1, "project filter finds compiler work").
+  testkit.truth(len(app.filtered(db, false, false, "", "high", false)) >= 1, "priority filter finds high work").
+  testkit.truth(len(app.filtered(db, false, false, "", "", true)) >= 1, "overdue filter finds the past-due chore").
+  testkit.equal_int(len(app.filtered(db, false, false, "nowhere", "", false)), 0, "unknown project matches nothing").
+end).
+
+testkit.test(s, "the summary counts open, done and overdue work", function() as Void
+  let data as Map[Any, Any] be app.summary(db).
+  testkit.equal_int(values.int_of(data, "total", 0), len(app.all_tasks(db)), "total matches").
+  testkit.equal_int(values.int_of(data, "open", 0) + values.int_of(data, "done", 0), len(app.all_tasks(db)), "open + done = total").
+  testkit.truth(values.int_of(data, "overdue", 0) >= 1, "the past-due task is counted as overdue").
+  testkit.truth(len(values.list_of(data, "by_project")) >= 1, "per-project counters").
+end).
+
+testkit.test(s, "the export command emits parseable JSON", function() as Void
+  let dumped as Text be JSON.stringify({"tasks": app.all_tasks(db), "summary": app.summary(db)}).
+  let parsed as Map[Any, Any] be Conversion.expect_map(JSON.parse(dumped)).
+  testkit.equal_int(len(values.list_of(parsed, "tasks")), len(app.all_tasks(db)), "all tasks present").
+  testkit.truth(values.int_of(values.map_of(parsed, "summary"), "total", 0) > 0, "summary embedded").
+end).
+
+testkit.test(s, "usage errors exit with code 2 and unknown commands too", function() as Void
+  testkit.equal_int(run("done"), 2, "missing id").
+  testkit.equal_int(run("nonsense"), 2, "unknown command").
+  testkit.equal_int(run("help"), 0, "help exits cleanly").
+  testkit.equal_int(run("--version"), 0, "version exits cleanly").
+end).
+
+testkit.test(s, "seeding twice is a no-op", function() as Void
+  let before as Int be len(app.all_tasks(db)).
+  let code as Int be run("seed").
+  testkit.equal_int(code, 0, "exit").
+  testkit.equal_int(len(app.all_tasks(db)), before, "no duplicates").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

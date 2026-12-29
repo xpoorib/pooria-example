@@ -1,0 +1,200 @@
+# Blog routes: public reading, search, comments and a moderation queue,
+# plus an RSS 2.0 feed generated from the same data.
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/query".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+use "domain".
+
+function nav_for(req as Request) as List[Any]
+  let items as List[Any] be [{"href": "/", "label": "Posts"}, {"href": "/feed.xml", "label": "RSS"}].
+  if sessionauth.signed_in(req) then
+    Collections.push(items, {"href": "/moderate", "label": "Moderation"}).
+  else
+    Collections.push(items, {"href": "/login", "label": "Sign in"}).
+  end
+  return items.
+end
+
+function render(db as Db, req as Request, title as Text, active as Text, content as Text) as Map[Any, Any]
+  let who as Text be "guest".
+  if sessionauth.signed_in(req) then
+    let user as Map[Any, Any] be orm.get(db, "users", sessionauth.subject(req)).
+    set who to values.text_of(user, "name", sessionauth.subject(req)).
+  end
+  return html.respond({
+    "title": title,
+    "site": "POORIA Notes",
+    "nav": nav_for(req),
+    "active": active,
+    "who": who,
+    "footer": "A multi-author blog written in POORIA"
+  }, content).
+end
+
+function form_get(form as Map[Text, Text], name as Text) as Text
+  if Collections.has(form, name) then
+    return form[name].
+  end
+  return "".
+end
+
+function post_cards(posts as List[Any]) as Text
+  let out as Text be "".
+  for p in posts do
+    let post as Map[Any, Any] be Conversion.expect_map(p).
+    let tags as List[Any] be values.list_of(post, "tags").
+    let tag_text as Text be Strings.join(tags, " · ").
+    set out to out + "<div class=\"card\" style=\"margin-bottom:16px\">" + html.link("/posts/" + values.text_of(post, "slug", ""), values.text_of(post, "title", "")) + "<div class=\"muted\">" + html.escape(values.truncate(values.text_of(post, "body", ""), 180)) + "</div><div class=\"hint\">" + html.escape(values.text_of(post, "author", "")) + " · " + html.date_human(values.text_of(post, "published_at", "")) + " · " + html.escape(tag_text) + "</div></div>".
+  end
+  if out == "" then
+    return "<p class=\"muted\">No posts match.</p>".
+  end
+  return out.
+end
+
+function xml_escape(text as Text) as Text
+  return html.escape(text).
+end
+
+function feed(db as Db, base as Text) as Text
+  let posts as List[Any] be query.sort_by(domain.published_posts(db), "published_at", true).
+  let out as Text be "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>".
+  set out to out + "<title>POORIA Notes</title><link>" + xml_escape(base) + "</link><description>Posts about the POORIA programming language</description>".
+  for p in posts do
+    let post as Map[Any, Any] be Conversion.expect_map(p).
+    let link as Text be base + "/posts/" + values.text_of(post, "slug", "").
+    set out to out + "<item><title>" + xml_escape(values.text_of(post, "title", "")) + "</title>".
+    set out to out + "<link>" + xml_escape(link) + "</link>".
+    set out to out + "<guid isPermaLink=\"true\">" + xml_escape(link) + "</guid>".
+    set out to out + "<description>" + xml_escape(values.truncate(values.text_of(post, "body", ""), 400)) + "</description>".
+    set out to out + "</item>".
+  end
+  return out + "</channel></rss>".
+end
+
+function build(db as Db, base_url as Text, log as Bool) as Map[Any, Any]
+  let app as Map[Any, Any] be Web.app().
+  if log then
+    Web.middleware(app, api.logger_middleware()).
+  end
+  Web.middleware(app, sessionauth.middleware()).
+
+  Web.get(app, "/static/app.css", function(req as Request) as Map[Any, Any]
+    return Web.add_header(Web.response(200, html.css()), "content-type", "text/css; charset=utf-8").
+  end).
+
+  # ---- public ----------------------------------------------------------
+  Web.get(app, "/", function(req as Request) as Map[Any, Any]
+    let posts as List[Any] be domain.published_posts(db).
+    let q as Text be Web.query_get(req, "q", "").
+    if q != "" then
+      set posts to query.search(posts, ["title", "body", "author"], q).
+    else
+      set posts to query.sort_by(posts, "published_at", true).
+    end
+    let search_form as Text be "<form class=\"row\" method=\"get\" action=\"/\" style=\"margin-bottom:18px\"><input name=\"q\" value=\"" + html.escape(q) + "\" placeholder=\"Search posts\" style=\"max-width:320px\"><button type=\"submit\">Search</button></form>".
+    let content as Text be html.h1("POORIA Notes", "A blog about the language, its compiler and its ecosystem.") + search_form + post_cards(posts).
+    return render(db, req, "Posts", "Posts", content).
+  end).
+
+  Web.get(app, "/posts/:slug", function(req as Request) as Map[Any, Any]
+    let post as Map[Any, Any] be domain.post_by_slug(db, req.params["slug"]).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    if not values.bool_of(post, "published", false) then
+      return Web.not_found().
+    end
+    let id as Text be values.text_of(post, "id", "").
+    let comments as List[Any] be domain.comments_for(db, id).
+    let comment_rows as List[Any] be [].
+    for c in comments do
+      let comment as Map[Any, Any] be Conversion.expect_map(c).
+      Collections.push(comment_rows, [values.text_of(comment, "author", ""), values.text_of(comment, "body", ""), html.date_human(values.text_of(comment, "created_at", ""))]).
+    end
+    let pending as Text be "".
+    if Web.query_get(req, "posted", "") == "1" then
+      set pending to html.flash("Thanks - your comment is awaiting moderation.", false).
+    end
+    let form as Text be html.form("/posts/" + req.params["slug"] + "/comments", "post", html.field("Name", html.input("author", "text", "", "Your name")) + html.field("Email (optional, never published)", html.input("email", "email", "", "you@example.com")) + html.field("Comment", html.textarea("body", "", 4)) + html.button("Post comment")).
+    let content as Text be pending + html.h1(values.text_of(post, "title", ""), values.text_of(post, "author", "") + " · " + html.date_human(values.text_of(post, "published_at", ""))) + "<div class=\"card\">" + html.nl2br(values.text_of(post, "body", "")) + "</div>" + "<h2>Comments</h2>" + html.table(["Author", "Comment", "When"], comment_rows) + "<h2>Leave a comment</h2>" + form.
+    return render(db, req, values.text_of(post, "title", ""), "Posts", content).
+  end).
+
+  Web.post(app, "/posts/:slug/comments", function(req as Request) as Map[Any, Any]
+    let post as Map[Any, Any] be domain.post_by_slug(db, req.params["slug"]).
+    if len(post) == 0 then
+      return Web.not_found().
+    end
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let body as Map[Any, Any] be {
+      "author": form_get(form, "author"),
+      "email": form_get(form, "email"),
+      "body": form_get(form, "body")
+    }.
+    let checked as Map[Any, Any] be validate.check(body, domain.COMMENT_SPEC, false).
+    if not values.bool_of(checked, "ok", false) then
+      let content as Text be html.flash(validate.first_error(checked), true) + html.h1(values.text_of(post, "title", ""), "") + "<p><a href=\"/posts/" + req.params["slug"] + "\">Back to the post</a></p>".
+      return render(db, req, "Comment rejected", "Posts", content).
+    end
+    let clean as Map[Any, Any] be values.map_of(checked, "values").
+    set clean["post_id"] to values.text_of(post, "id", "").
+    set clean["status"] to "pending".
+    orm.put(db, "comments", clean).
+    return Web.redirect("/posts/" + req.params["slug"] + "?posted=1").
+  end).
+
+  Web.get(app, "/feed.xml", function(req as Request) as Map[Any, Any]
+    let resp as Map[Any, Any] be Web.response(200, feed(db, base_url)).
+    return Web.add_header(resp, "content-type", "application/rss+xml; charset=utf-8").
+  end).
+
+  # ---- auth + moderation ----------------------------------------------
+  sessionauth.install(app, "/moderate",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return domain.authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return domain.scopes_for(roles).
+    end).
+
+  Web.get(app, "/moderate", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "blog:moderate").
+    let rows as List[Any] be [].
+    for c in domain.pending_comments(db) do
+      let comment as Map[Any, Any] be Conversion.expect_map(c).
+      let id as Text be values.text_of(comment, "id", "").
+      let token as Text be sessionauth.csrf_field(req).
+      let actions as Text be "<form method=\"post\" action=\"/moderate/" + id + "/approve\" style=\"display:inline\">" + token + html.button("Approve") + "</form> <form method=\"post\" action=\"/moderate/" + id + "/reject\" style=\"display:inline\">" + token + html.button_secondary("Reject") + "</form>".
+      Collections.push(rows, [values.text_of(comment, "author", ""), values.text_of(comment, "body", ""), {"html": actions}]).
+    end
+    let content as Text be html.h1("Moderation queue", to_text(len(rows)) + " comments awaiting a decision") + html.table(["Author", "Comment", "Decision"], rows).
+    return render(db, req, "Moderation", "Moderation", content).
+  end).
+
+  Web.post(app, "/moderate/:id/approve", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "blog:moderate").
+    domain.moderate(db, req.params["id"], "approved", sessionauth.subject(req)).
+    return Web.redirect("/moderate").
+  end).
+
+  Web.post(app, "/moderate/:id/reject", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "blog:moderate").
+    domain.moderate(db, req.params["id"], "rejected", sessionauth.subject(req)).
+    return Web.redirect("/moderate").
+  end).
+
+  return app.
+end
