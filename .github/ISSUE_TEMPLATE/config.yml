@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: POORIA compiler and runtime
+    url: https://github.com/xpoorib/pooria-language/issues
+    about: Language, compiler, verifier and VM issues belong upstream, not in the examples repository.
+  - name: Security report
+    url: https://github.com/xpoorib/pooria-example/security/advisories/new
+    about: Please report vulnerabilities privately; see SECURITY.md.

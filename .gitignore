@@ -1,0 +1,22 @@
+# POORIA databases and their sidecar files
+data/
+*.db
+*.db.idx
+*.db.wal
+*.db.lock
+
+# build output
+*.pbc
+build/
+dist/
+out/
+
+# editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# local scratch space used while developing the examples
+.scratch/
+.scratch2/
