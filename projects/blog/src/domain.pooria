@@ -1,0 +1,206 @@
+# Multi-author blog data model: posts, comments, moderation queue.
+#
+# Comments arrive from anonymous readers, so they are stored as "pending"
+# and only become visible when a moderator approves them. The moderation
+# queue is a state machine: pending -> approved | rejected, and only pending
+# comments can be decided, which keeps a double-click from flipping a
+# decision silently.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["blog:read", "blog:write", "blog:moderate"],
+  "author": ["blog:read", "blog:write"],
+  "moderator": ["blog:read", "blog:moderate"]
+}.
+
+let POST_SPEC as Map[Any, Any] be {
+  "title": {"required": true, "type": "text", "min_len": 4, "max_len": 140, "trim": true},
+  "body": {"required": true, "type": "text", "min_len": 20, "max_len": 6000},
+  "tags": {"type": "list", "max_items": 8},
+  "published": {"type": "bool"}
+}.
+
+let COMMENT_SPEC as Map[Any, Any] be {
+  "author": {"required": true, "type": "text", "min_len": 2, "max_len": 60, "trim": true},
+  "email": {"type": "text", "email": true, "max_len": 120, "trim": true},
+  "body": {"required": true, "type": "text", "min_len": 5, "max_len": 1000, "trim": true}
+}.
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  let problems as List[Any] be validate.password_errors(secret_text).
+  if len(problems) > 0 then
+    raise "password " + Conversion.expect_text(problems[0]).
+  end
+  return orm.put(db, "users", {
+    "email": Strings.lower(email),
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16)
+  }).
+end
+
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+function published_posts(db as Db) as List[Any]
+  let out as List[Any] be [].
+  for p in orm.all(db, "posts") do
+    let post as Map[Any, Any] be Conversion.expect_map(p).
+    if values.bool_of(post, "published", false) then
+      Collections.push(out, post).
+    end
+  end
+  return out.
+end
+
+function post_by_slug(db as Db, slug as Text) as Map[Any, Any]
+  return orm.find_by(db, "posts", "slug", slug).
+end
+
+function comments_for(db as Db, post_id as Text) as List[Any]
+  let out as List[Any] be [].
+  for c in orm.all(db, "comments") do
+    let comment as Map[Any, Any] be Conversion.expect_map(c).
+    if values.text_of(comment, "post_id", "") == post_id and values.text_of(comment, "status", "") == "approved" then
+      Collections.push(out, comment).
+    end
+  end
+  return out.
+end
+
+function pending_comments(db as Db) as List[Any]
+  let out as List[Any] be [].
+  for c in orm.all(db, "comments") do
+    let comment as Map[Any, Any] be Conversion.expect_map(c).
+    if values.text_of(comment, "status", "") == "pending" then
+      Collections.push(out, comment).
+    end
+  end
+  return out.
+end
+
+# Decide a pending comment. Anything that is not pending is left untouched,
+# and the return value says whether the decision was applied.
+function moderate(db as Db, id as Text, decision as Text, moderator as Text) as Bool
+  let comment as Map[Any, Any] be orm.get(db, "comments", id).
+  if len(comment) == 0 then
+    return false.
+  end
+  if values.text_of(comment, "status", "") != "pending" then
+    return false.
+  end
+  orm.update(db, "comments", id, {
+    "status": decision,
+    "moderated_by": moderator,
+    "moderated_at": values.iso_now()
+  }).
+  return true.
+end
+
+function slug_for(db as Db, title as Text, exclude_id as Text) as Text
+  let base as Text be values.slugify(title).
+  let candidate as Text be base.
+  let n be 2.
+  let searching be true.
+  while searching do
+    let found as Map[Any, Any] be post_by_slug(db, candidate).
+    if len(found) == 0 or values.text_of(found, "id", "") == exclude_id then
+      set searching to false.
+    else
+      set candidate to base + "-" + to_text(n).
+      set n to n + 1.
+    end
+  end
+  return candidate.
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-blog-schema", "up": function() as Void
+      schema.define(db, "posts", POST_SPEC).
+      schema.define(db, "comments", COMMENT_SPEC).
+    end}
+  ]).
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  create_user(db, "author@example.com", "Ana Author", "PooriaDemo2026", ["author"]).
+  create_user(db, "moderator@example.com", "Mo Moderator", "PooriaDemo2026", ["moderator"]).
+  return true.
+end
+
+function seed_content(db as Db) as Bool
+  if orm.count(db, "posts") > 0 then
+    return false.
+  end
+  orm.put(db, "posts", {
+    "title": "Writing a bytecode verifier",
+    "slug": "writing-a-bytecode-verifier",
+    "body": "Every .pbc image POORIA executes is verified first: instruction structure, jump targets and stack-depth agreement are checked before a single opcode runs. The verifier is a few hundred lines of C and it is the reason a corrupted file produces a diagnostic instead of a crash. This post walks through the dataflow pass, why it tracks a stack height rather than types, and where the checks stop.",
+    "tags": ["compiler", "bytecode"],
+    "published": true,
+    "author": "Ana Author",
+    "published_at": values.iso_now()
+  }).
+  orm.put(db, "posts", {
+    "title": "A database that fits in a page",
+    "slug": "a-database-that-fits-in-a-page",
+    "body": "The standard library DB module stores records in 4096-byte pages with a write-ahead log. Record format v1 is a version byte, two length fields, the key, the value and a CRC32. The ORM layer above it caps documents at 3500 bytes for exactly this reason. This post explains the commit path and what recovery replays.",
+    "tags": ["database", "storage"],
+    "published": true,
+    "author": "Ana Author",
+    "published_at": values.iso_now()
+  }).
+  orm.put(db, "posts", {
+    "title": "Notes towards a self-hosting plan",
+    "slug": "notes-towards-a-self-hosting-plan",
+    "body": "Self-hosting is only claimed once POORIA compiles its own source. This unpublished draft records the staged plan: freeze the type checker, port the lexer, then compare emitted bytecode against the reference compiler on the test corpus.",
+    "tags": ["roadmap"],
+    "published": false,
+    "author": "Ana Author"
+  }).
+  orm.put(db, "comments", {
+    "post_id": "",
+    "author": "Sam Reader",
+    "email": "sam@example.com",
+    "body": "The stack-height argument is convincing, thank you.",
+    "status": "pending"
+  }).
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let users as Bool be seed_users(db).
+  let content as Bool be seed_content(db).
+  return users or content.
+end

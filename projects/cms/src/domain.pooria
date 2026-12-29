@@ -1,0 +1,227 @@
+# Content model for the CMS: posts, categories, users, revisions.
+#
+# Business rules that live here rather than in routes:
+#   * slugs are unique and derived from the title when not supplied
+#   * every edit snapshots the previous body into `revisions`
+#   * only "published" posts are visible on the public site
+#   * a post cannot be published without a title, a body and a category
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/core/random".
+use "../../../frameworks/validation/validate".
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["cms:read", "cms:write", "cms:publish", "users:read"],
+  "editor": ["cms:read", "cms:write"],
+  "viewer": ["cms:read"]
+}.
+
+let POST_SPEC as Map[Any, Any] be {
+  "title": {"required": true, "type": "text", "min_len": 3, "max_len": 140, "trim": true},
+  "slug": {"type": "text", "slug": true, "max_len": 80},
+  "body": {"required": true, "type": "text", "min_len": 10, "max_len": 3000},
+  "category": {"required": true, "type": "text", "min_len": 2, "max_len": 40, "trim": true},
+  "status": {"required": true, "type": "text", "one_of": ["draft", "published"]},
+  "tags": {"type": "list", "max_items": 6}
+}.
+
+let CATEGORY_SPEC as Map[Any, Any] be {
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 40, "trim": true},
+  "description": {"type": "text", "max_len": 200, "trim": true}
+}.
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  let unknown as List[Any] be rbac.unknown_roles(ROLES, roles).
+  if len(unknown) > 0 then
+    raise "unknown role: " + Conversion.expect_text(unknown[0]).
+  end
+  let problems as List[Any] be validate.password_errors(secret_text).
+  if len(problems) > 0 then
+    raise "password " + Conversion.expect_text(problems[0]).
+  end
+  return orm.put(db, "users", {
+    "email": Strings.lower(email),
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16),
+    "active": true
+  }).
+end
+
+# Used by sessionauth.install: returns the user document or {}.
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not values.bool_of(user, "active", true) then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+# Slugs are unique per collection; a numeric suffix resolves collisions.
+function unique_slug(db as Db, desired as Text, exclude_id as Text) as Text
+  let base as Text be values.slugify(desired).
+  let candidate as Text be base.
+  let n be 2.
+  let taken be true.
+  while taken do
+    let found as Map[Any, Any] be orm.find_by(db, "posts", "slug", candidate).
+    if len(found) == 0 or values.text_of(found, "id", "") == exclude_id then
+      set taken to false.
+    else
+      set candidate to base + "-" + to_text(n).
+      set n to n + 1.
+    end
+  end
+  return candidate.
+end
+
+function public_posts(db as Db) as List[Any]
+  let all_posts as List[Any] be orm.all(db, "posts").
+  let published as List[Any] be [].
+  for p in all_posts do
+    let post as Map[Any, Any] be Conversion.expect_map(p).
+    if values.text_of(post, "status", "") == "published" then
+      Collections.push(published, post).
+    end
+  end
+  return published.
+end
+
+function post_by_slug(db as Db, slug as Text) as Map[Any, Any]
+  return orm.find_by(db, "posts", "slug", slug).
+end
+
+function save_revision(db as Db, post as Map[Any, Any], editor as Text) as Void
+  orm.put(db, "revisions", {
+    "post_id": values.text_of(post, "id", ""),
+    "title": values.text_of(post, "title", ""),
+    "body": values.text_of(post, "body", ""),
+    "editor": editor,
+    "saved_at": values.iso_now()
+  }).
+end
+
+function revisions_for(db as Db, post_id as Text) as List[Any]
+  let rows as List[Any] be [].
+  for r in orm.all(db, "revisions") do
+    let rev as Map[Any, Any] be Conversion.expect_map(r).
+    if values.text_of(rev, "post_id", "") == post_id then
+      Collections.push(rows, rev).
+    end
+  end
+  return rows.
+end
+
+function category_names(db as Db) as List[Any]
+  let names as List[Any] be [].
+  for c in orm.all(db, "categories") do
+    Collections.push(names, values.text_of(Conversion.expect_map(c), "name", "")).
+  end
+  return Collections.sort(names).
+end
+
+function dashboard_counts(db as Db) as Map[Any, Any]
+  let posts as List[Any] be orm.all(db, "posts").
+  let published be 0.
+  let drafts be 0.
+  for p in posts do
+    if values.text_of(Conversion.expect_map(p), "status", "") == "published" then
+      set published to published + 1.
+    else
+      set drafts to drafts + 1.
+    end
+  end
+  return {
+    "posts": len(posts),
+    "published": published,
+    "drafts": drafts,
+    "categories": orm.count(db, "categories"),
+    "users": orm.count(db, "users"),
+    "revisions": orm.count(db, "revisions")
+  }.
+end
+
+# ---- schema and demo content --------------------------------------------
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-cms-schema", "up": function() as Void
+      schema.define(db, "posts", POST_SPEC).
+      schema.define(db, "categories", CATEGORY_SPEC).
+    end}
+  ]).
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  create_user(db, "admin@example.com", "Ada Admin", "PooriaDemo2026", ["admin"]).
+  create_user(db, "editor@example.com", "Eli Editor", "PooriaDemo2026", ["editor"]).
+  return true.
+end
+
+function seed_content(db as Db) as Bool
+  if orm.count(db, "posts") > 0 then
+    return false.
+  end
+  orm.put(db, "categories", {"name": "Engineering", "description": "Notes from the language team"}).
+  orm.put(db, "categories", {"name": "Product", "description": "Roadmap and releases"}).
+  orm.put(db, "categories", {"name": "Community", "description": "Events and contributors"}).
+  orm.put(db, "posts", {
+    "title": "Why POORIA statements end with a full stop",
+    "slug": "why-pooria-statements-end-with-a-full-stop",
+    "body": "POORIA programs read as English sentences: every statement ends with a period, blocks open with then or do and close with end. The constraint is deliberate. It removes punctuation ambiguity from the grammar and makes error messages point at a sentence rather than a brace.",
+    "category": "Engineering",
+    "status": "published",
+    "tags": ["language", "design"],
+    "published_at": values.iso_now()
+  }).
+  orm.put(db, "posts", {
+    "title": "POORIA Database in practice",
+    "slug": "pooria-database-in-practice",
+    "body": "The DB module is a crash-safe key-value store with a write-ahead log and a page format of its own. The ORM layer on top of it adds collections and transactional writes. This post walks through what the log does on commit and why records are capped to one page.",
+    "category": "Engineering",
+    "status": "published",
+    "tags": ["database"],
+    "published_at": values.iso_now()
+  }).
+  orm.put(db, "posts", {
+    "title": "Draft: release notes for 0.2",
+    "slug": "release-notes-0-2",
+    "body": "This draft collects the changes queued for the next toolkit release. It is intentionally unpublished so the CMS shows the draft workflow and the publish permission.",
+    "category": "Product",
+    "status": "draft",
+    "tags": ["release"]
+  }).
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let created_users as Bool be seed_users(db).
+  let created_content as Bool be seed_content(db).
+  return created_users or created_content.
+end

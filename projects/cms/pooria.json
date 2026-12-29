@@ -1,0 +1,7 @@
+{
+  "name": "cms",
+  "version": "1.0.0",
+  "description": "POORIA CMS",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

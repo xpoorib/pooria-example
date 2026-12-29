@@ -1,0 +1,7 @@
+{
+  "name": "rest-api",
+  "version": "1.0.0",
+  "description": "POORIA Device Inventory API",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}

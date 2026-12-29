@@ -1,0 +1,180 @@
+# Route table for the device-inventory REST API.
+#
+# Exported as build(cfg, db) so that main.pooria serves it and the test
+# suite dispatches real requests into the same object. Nothing here opens a
+# socket: the app is a value, which is what makes in-process tests faithful.
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/auth/guard".
+use "../../../frameworks/auth/token".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+use "domain".
+
+function bad_credentials() as Map[Any, Any]
+  return API.unauthorized("invalid email or password").
+end
+
+function build(db as Db, secret as Text, log as Bool) as ApiRouter
+  let r be api.router({
+    "title": "POORIA Device Inventory API",
+    "version": "1.0.0",
+    "description": "Devices, sites and audit records for a small operations fleet. Bearer tokens are HS256 JWTs issued by /api/v1/auth/login.",
+    "secret": secret,
+    "log": log,
+    "rate": 600
+  }).
+  api.health(r).
+
+  # ---- authentication ---------------------------------------------------
+  api.post(r, "/api/v1/auth/login", "Exchange email and password for a bearer token", "", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let clean as Map[Any, Any] be validate.require_valid(body, {
+      "email": {"required": true, "type": "text", "email": true, "trim": true},
+      "password": {"required": true, "type": "text", "max_len": 200}
+    }, false).
+    let email as Text be Strings.lower(values.text_of(clean, "email", "")).
+    let secret_text as Text be values.text_of(clean, "password", "").
+    let user as Map[Any, Any] be domain.user_by_email(db, email).
+    if len(user) == 0 then
+      domain.audit(db, "login", email, "unknown account", false).
+      return bad_credentials().
+    end
+    if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+      domain.audit(db, "login", email, "bad password", false).
+      return bad_credentials().
+    end
+    let roles as List[Any] be values.list_of(user, "roles").
+    let scopes as List[Any] be domain.scopes_for(roles).
+    let subject as Text be values.text_of(user, "id", "").
+    let issued as Text be token.sign({
+      "sub": subject,
+      "email": email,
+      "name": values.text_of(user, "name", ""),
+      "scopes": scopes
+    }, secret, 3600).
+    domain.audit(db, "login", email, "ok", true).
+    return API.ok({
+      "token": issued,
+      "token_type": "Bearer",
+      "expires_in": 3600,
+      "user": {
+        "id": subject,
+        "email": email,
+        "name": values.text_of(user, "name", ""),
+        "roles": roles,
+        "scopes": scopes
+      }
+    }).
+  end).
+
+  api.get(r, "/api/v1/auth/me", "Identity carried by the current token", "", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "").
+    return API.ok({
+      "subject": guard.subject(req),
+      "scopes": guard.scopes(req),
+      "request_id": req.headers["x-request-id"]
+    }).
+  end).
+
+  # ---- devices ----------------------------------------------------------
+  api.get(r, "/api/v1/devices", "List devices (filter, search, paginate)", "devices:read", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:read").
+    return api.list_response(req, orm.all(db, "devices"), ["name", "serial", "site", "firmware"]).
+  end).
+
+  api.post(r, "/api/v1/devices", "Register a device", "devices:write", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:write").
+    let clean as Map[Any, Any] be validate.require_valid(API.body_object(req), domain.DEVICE_SPEC, false).
+    let serial as Text be values.text_of(clean, "serial", "").
+    if len(orm.find_by(db, "devices", "serial", serial)) > 0 then
+      raise "API: a device with that serial already exists".
+    end
+    let saved as Map[Any, Any] be orm.put(db, "devices", clean).
+    domain.audit(db, "device.create", guard.subject(req), values.text_of(saved, "id", ""), true).
+    return API.created(saved).
+  end).
+
+  api.get(r, "/api/v1/devices/:id", "Fetch one device", "devices:read", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:read").
+    let doc as Map[Any, Any] be orm.get(db, "devices", API.path_param(req, "id")).
+    if len(doc) == 0 then
+      return API.not_found("device not found").
+    end
+    return API.ok(doc).
+  end).
+
+  api.patch(r, "/api/v1/devices/:id", "Update the supplied fields of a device", "devices:write", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:write").
+    let id as Text be API.path_param(req, "id").
+    if len(orm.get(db, "devices", id)) == 0 then
+      return API.not_found("device not found").
+    end
+    let clean as Map[Any, Any] be validate.require_valid(API.body_object(req), domain.DEVICE_SPEC, true).
+    if len(clean) == 0 then
+      raise "API: no updatable fields supplied".
+    end
+    let saved as Map[Any, Any] be orm.update(db, "devices", id, clean).
+    domain.audit(db, "device.update", guard.subject(req), id, true).
+    return API.ok(saved).
+  end).
+
+  api.del(r, "/api/v1/devices/:id", "Remove a device", "devices:write", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:write").
+    let id as Text be API.path_param(req, "id").
+    if not orm.remove(db, "devices", id) then
+      return API.not_found("device not found").
+    end
+    domain.audit(db, "device.delete", guard.subject(req), id, true).
+    return API.no_content().
+  end).
+
+  api.post(r, "/api/v1/devices/:id/checkin", "Mark a device online and count the check-in", "devices:write", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:write").
+    let id as Text be API.path_param(req, "id").
+    if len(orm.get(db, "devices", id)) == 0 then
+      return API.not_found("device not found").
+    end
+    let checkins as Int be orm.increment(db, "devices", id, "checkins", 1).
+    let updated as Map[Any, Any] be orm.mutate(db, "devices", id, function(doc as Map[Any, Any]) as Any
+      set doc["last_seen"] to values.iso_now().
+      set doc["status"] to "online".
+      return doc.
+    end).
+    return API.ok({"device": updated, "checkins": checkins}).
+  end).
+
+  # ---- sites, stats, audit ---------------------------------------------
+  api.get(r, "/api/v1/sites", "List sites", "sites:read", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "sites:read").
+    return api.list_response(req, orm.all(db, "sites"), ["name", "region"]).
+  end).
+
+  api.get(r, "/api/v1/stats", "Fleet statistics", "devices:read", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "devices:read").
+    return API.ok(domain.device_stats(db)).
+  end).
+
+  api.get(r, "/api/v1/audit", "Recent audit records", "audit:read", function(req as Request) as Map[Any, Any]
+    guard.require(req, secret, "audit:read").
+    let docs as List[Any] be orm.all(db, "audit").
+    return api.list_response(req, docs, ["action", "subject", "detail"]).
+  end).
+
+  # ---- documentation and fallback --------------------------------------
+  api.install_docs(r).
+  api.fallback(r, "/api", 5).
+  Web.get(r.app, "/", function(req as Request) as Map[Any, Any]
+    return Web.redirect("/api/docs").
+  end).
+  return r.
+end
