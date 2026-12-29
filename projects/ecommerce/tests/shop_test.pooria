@@ -1,0 +1,160 @@
+# Storefront tests: cart arithmetic, stock guards, discount codes, checkout,
+# server-side pricing and the order desk permission boundary.
+
+use Strings.
+use Conversion.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/shop.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, false).
+
+# The session subject is the user record id, so the tests look it up from the
+# store instead of peeking into the (module-local) session table.
+function user_id(email as Text) as Text
+  return values.text_of(orm.find_by(db, "users", "email", email), "id", "").
+end
+
+function customer_cookie() as Text
+  return http.login_form(web, "customer@example.com", "PooriaDemo2026").
+end
+
+function admin_cookie() as Text
+  return http.login_form(web, "admin@example.com", "PooriaDemo2026").
+end
+
+function add(cookie as Text, sku as Text, qty as Text) as Map[Any, Any]
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  return http.submit(web, "/cart/add", {"_csrf": token, "sku": sku, "qty": qty}, cookie).
+end
+
+function cart_page(cookie as Text) as Map[Any, Any]
+  return http.browser_get(web, "/cart", cookie).
+end
+
+let s be testkit.suite("ecommerce").
+
+testkit.test(s, "the catalogue lists products with prices and stock", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "Bytecode mug", "product listed").
+  testkit.contains(http.body(resp), "£12.00", "price formatted in pounds").
+end).
+
+testkit.test(s, "adding to the cart requires a session", function() as Void
+  let resp be http.submit(web, "/cart/add", {"sku": "MUG-01", "qty": "1"}, "").
+  testkit.equal_int(http.status(resp), 302, "redirect to login").
+  testkit.contains(http.header(resp, "location"), "/login", "login path").
+end).
+
+testkit.test(s, "a cart totals its lines", function() as Void
+  let cookie as Text be customer_cookie().
+  let added be add(cookie, "MUG-01", "2").
+  testkit.equal_int(http.status(added), 302, "added").
+  let page as Map[Any, Any] be cart_page(cookie).
+  testkit.contains(http.body(page), "£24.00", "subtotal 2 x £12").
+  testkit.contains(http.body(page), "£24.00", "total equals subtotal without a code").
+end).
+
+testkit.test(s, "a quantity above stock is refused with a message", function() as Void
+  let cookie as Text be customer_cookie().
+  let resp be add(cookie, "BOOK-01", "5").
+  testkit.equal_int(http.status(resp), 200, "error page").
+  testkit.contains(http.body(resp), "Only 2 left in stock", "explains the limit").
+  let line as Map[Any, Any] be app.cart_line(db, user_id("customer@example.com"), "BOOK-01").
+  testkit.equal_int(len(line), 0, "nothing was added").
+end).
+
+testkit.test(s, "a discount code reduces the total by its percentage", function() as Void
+  let cookie as Text be customer_cookie().
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  let applied be http.submit(web, "/cart/discount", {"_csrf": token, "code": "pooria10"}, cookie).
+  testkit.equal_int(http.status(applied), 302, "code applied").
+  let page as Map[Any, Any] be cart_page(cookie).
+  testkit.contains(http.body(page), "Discount POORIA10 (-10%)", "discount line shown").
+  testkit.contains(http.body(page), "£21.60", "total after 10% off £24").
+end).
+
+testkit.test(s, "checkout writes an order, reserves stock and empties the cart", function() as Void
+  let cookie as Text be customer_cookie().
+  let before as Map[Any, Any] be orm.find_by(db, "products", "sku", "MUG-01").
+  let stock_before as Int be values.int_of(before, "stock", 0).
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  let resp be http.submit(web, "/checkout", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(resp), 200, "confirmation page").
+  testkit.contains(http.body(resp), "Thank you", "order acknowledged").
+  let after as Map[Any, Any] be orm.find_by(db, "products", "sku", "MUG-01").
+  testkit.equal_int(values.int_of(after, "stock", 0), stock_before - 2, "two mugs reserved").
+  let user_id as Text be user_id("customer@example.com").
+  testkit.equal_int(len(app.cart_items(db, user_id)), 0, "cart cleared").
+  let orders as List[Any] be app.orders_for(db, user_id).
+  testkit.equal_int(len(orders), 1, "one order stored").
+  let order as Map[Any, Any] be Conversion.expect_map(orders[0]).
+  testkit.equal_int(values.int_of(order, "total", 0), 2160, "discounted total stored in pence").
+end).
+
+testkit.test(s, "an empty cart cannot be checked out", function() as Void
+  let cookie as Text be customer_cookie().
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  let resp be http.submit(web, "/checkout", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(resp), 200, "error page").
+  testkit.contains(http.body(resp), "cart is empty", "explains why").
+end).
+
+testkit.test(s, "stock cannot be oversold when the shelf empties first", function() as Void
+  let cookie as Text be customer_cookie().
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  http.submit(web, "/cart/discount", {"_csrf": token, "code": ""}, cookie).
+  add(cookie, "TEE-01", "1").
+  let tee as Map[Any, Any] be orm.find_by(db, "products", "sku", "TEE-01").
+  orm.update(db, "products", values.text_of(tee, "id", ""), {"stock": 0}).
+  let resp be http.submit(web, "/checkout", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(resp), 200, "checkout refused").
+  testkit.contains(http.body(resp), "Not enough stock", "stock guard message").
+  let after as Map[Any, Any] be orm.find_by(db, "products", "sku", "TEE-01").
+  testkit.equal_int(values.int_of(after, "stock", 0), 0, "stock never goes negative").
+  testkit.equal_int(len(app.cart_items(db, user_id("customer@example.com"))), 1, "cart preserved for a retry").
+end).
+
+testkit.test(s, "only staff can reach the order desk", function() as Void
+  let customer as Text be customer_cookie().
+  let denied as Map[Any, Any] be http.browser_get(web, "/admin/orders", customer).
+  testkit.equal_int(http.status(denied), 403, "customer forbidden").
+  let admin as Text be admin_cookie().
+  let allowed as Map[Any, Any] be http.browser_get(web, "/admin/orders", admin).
+  testkit.equal_int(http.status(allowed), 200, "admin allowed").
+  testkit.contains(http.body(allowed), "ORD-", "orders listed").
+end).
+
+testkit.test(s, "staff can move an order to shipped", function() as Void
+  let admin as Text be admin_cookie().
+  let token as Text be http.csrf_token(web, "/admin/orders", admin).
+  let orders as List[Any] be orm.all(db, "orders").
+  let order as Map[Any, Any] be Conversion.expect_map(orders[0]).
+  let ref as Text be values.text_of(order, "ref", "").
+  let resp be http.submit(web, "/admin/orders/" + ref + "/status", {"_csrf": token, "status": "shipped"}, admin).
+  testkit.equal_int(http.status(resp), 302, "redirect").
+  let updated as Map[Any, Any] be orm.find_by(db, "orders", "ref", ref).
+  testkit.equal_text(values.text_of(updated, "status", ""), "shipped", "status updated").
+end).
+
+testkit.test(s, "prices come from the catalogue, not the request", function() as Void
+  let cookie as Text be customer_cookie().
+  let token as Text be http.csrf_token(web, "/cart", cookie).
+  http.submit(web, "/cart/add", {"_csrf": token, "sku": "STK-01", "qty": "1", "price": "1"}, cookie).
+  let page as Map[Any, Any] be cart_page(cookie).
+  testkit.contains(http.body(page), "£5.00", "sticker pack priced from the record").
+  testkit.falsity(Strings.contains(http.body(page), "£0.01"), "submitted price ignored").
+end).
+
+testkit.finish(s).
+DB.close(db).
+Files.remove_all(dir).

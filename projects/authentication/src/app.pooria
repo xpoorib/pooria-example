@@ -1,0 +1,404 @@
+# Authentication service: registration, login with lockout, short-lived
+# access tokens, rotating refresh tokens, session listing, password change
+# and an admin surface.
+#
+# Design notes
+# - Access tokens are HS256 JWTs with a 15 minute lifetime; the API guard
+#   verifies them without touching the database.
+# - Refresh tokens are opaque 32-byte values. Only their SHA-256 digest is
+#   stored, so a database leak does not hand over usable sessions.
+# - Refresh rotation is single-use: presenting a refresh token revokes it and
+#   issues a new one. Replaying an old token therefore fails.
+# - Five consecutive bad passwords lock an account for 15 minutes. The counter
+#   resets on a successful login and the lock is time based, not permanent.
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/auth/guard".
+use "../../../frameworks/auth/token".
+use "../../../frameworks/auth/sha256".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/core/random".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+
+
+
+
+
+
+
+
+# Returns {status: "ok"|"bad"|"locked", user: Map, retry_after: Int}
+
+
+
+
+# Rotate: the presented token is marked used+revoked, and a fresh one issued.
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["auth:user", "auth:admin"],
+  "member": ["auth:user"]
+}.
+
+let ACCESS_TTL be 900.
+
+let REFRESH_TTL be 1209600.
+
+let MAX_FAILURES be 5.
+
+let LOCK_MS be 900000.
+
+let REGISTER_SPEC as Map[Any, Any] be {
+  "email": {"required": true, "type": "text", "email": true, "max_len": 120, "trim": true},
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 60, "trim": true},
+  "password": {"required": true, "type": "text", "min_len": 10, "max_len": 200}
+}.
+
+let LOGIN_SPEC as Map[Any, Any] be {
+  "email": {"required": true, "type": "text", "email": true, "trim": true},
+  "password": {"required": true, "type": "text", "max_len": 200}
+}.
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function audit(db as Db, email as Text, action as Text, detail as Text) as Void
+  orm.put(db, "audit", {
+    "email": email,
+    "action": action,
+    "detail": values.truncate(detail, 200),
+    "at": values.iso_now()
+  }).
+end
+
+function register(db as Db, email as Text, name as Text, secret_text as Text) as Map[Any, Any]
+  let normalised as Text be Strings.lower(email).
+  if len(user_by_email(db, normalised)) > 0 then
+    raise "conflict: an account with that email already exists".
+  end
+  let problems as List[Any] be validate.password_errors(secret_text).
+  if len(problems) > 0 then
+    raise "weak password: " + Conversion.expect_text(problems[0]).
+  end
+  let user as Map[Any, Any] be orm.put(db, "users", {
+    "email": normalised,
+    "name": name,
+    "roles": ["member"],
+    "password_hash": password.hash_with(secret_text, 24),
+    "failures": 0,
+    "locked_until": 0
+  }).
+  audit(db, normalised, "register", "account created").
+  return user.
+end
+
+function login(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    # Same shape and cost as a wrong password to avoid an account oracle.
+    password.verify(secret_text, "pbkdf2$sha256$16$AAAA$AAAA").
+    return {"status": "bad", "user": {}, "retry_after": 0}.
+  end
+  let id as Text be values.text_of(user, "id", "").
+  let locked_until as Int be values.int_of(user, "locked_until", 0).
+  if locked_until > values.now_ms() then
+    let seconds as Int be (locked_until - values.now_ms()) / 1000 + 1.
+    return {"status": "locked", "user": user, "retry_after": seconds}.
+  end
+  if password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    orm.update(db, "users", id, {"failures": 0, "locked_until": 0}).
+    audit(db, values.text_of(user, "email", ""), "login", "success").
+    return {"status": "ok", "user": orm.get(db, "users", id), "retry_after": 0}.
+  end
+  let failures as Int be values.int_of(user, "failures", 0) + 1.
+  if failures >= MAX_FAILURES then
+    orm.update(db, "users", id, {"failures": failures, "locked_until": values.now_ms() + LOCK_MS}).
+    audit(db, values.text_of(user, "email", ""), "lockout", "too many failed attempts").
+    return {"status": "locked", "user": user, "retry_after": LOCK_MS / 1000}.
+  end
+  orm.update(db, "users", id, {"failures": failures}).
+  audit(db, values.text_of(user, "email", ""), "login", "bad password (" + to_text(failures) + ")").
+  return {"status": "bad", "user": user, "retry_after": 0}.
+end
+
+function digest(value as Text) as Text
+  return sha256.hex_text(value).
+end
+
+function issue_tokens(db as Db, user as Map[Any, Any], secret as Text) as Map[Any, Any]
+  let id as Text be values.text_of(user, "id", "").
+  let roles as List[Any] be values.list_of(user, "roles").
+  let access as Text be token.sign({
+    "sub": id,
+    "email": values.text_of(user, "email", ""),
+    "scopes": scopes_for(roles)
+  }, secret, ACCESS_TTL).
+  let refresh as Text be random.token(32).
+  orm.put(db, "refresh_tokens", {
+    "user": id,
+    "digest": digest(refresh),
+    "expires": values.now_ms() + REFRESH_TTL * 1000,
+    "revoked": false,
+    "used": false
+  }).
+  return {
+    "access_token": access,
+    "refresh_token": refresh,
+    "token_type": "Bearer",
+    "expires_in": ACCESS_TTL,
+    "scopes": scopes_for(roles)
+  }.
+end
+
+function token_by_digest(db as Db, refresh_text as Text) as Map[Any, Any]
+  let wanted as Text be digest(refresh_text).
+  for row in orm.all(db, "refresh_tokens") do
+    let record as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(record, "digest", "") == wanted then
+      return record.
+    end
+  end
+  return {}.
+end
+
+function rotate(db as Db, refresh_text as Text, secret as Text) as Map[Any, Any]
+  let record as Map[Any, Any] be token_by_digest(db, refresh_text).
+  if len(record) == 0 then
+    raise "invalid refresh token".
+  end
+  if values.bool_of(record, "revoked", false) then
+    raise "refresh token already revoked".
+  end
+  if values.int_of(record, "expires", 0) < values.now_ms() then
+    raise "refresh token expired".
+  end
+  orm.update(db, "refresh_tokens", values.text_of(record, "id", ""), {"revoked": true, "used": true}).
+  let user as Map[Any, Any] be orm.get(db, "users", values.text_of(record, "user", "")).
+  if len(user) == 0 then
+    raise "account no longer exists".
+  end
+  return issue_tokens(db, user, secret).
+end
+
+function revoke_all(db as Db, user as Text) as Int
+  let count be 0.
+  for row in orm.all(db, "refresh_tokens") do
+    let record as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(record, "user", "") == user and not values.bool_of(record, "revoked", false) then
+      orm.update(db, "refresh_tokens", values.text_of(record, "id", ""), {"revoked": true}).
+      set count to count + 1.
+    end
+  end
+  return count.
+end
+
+function revoke_one(db as Db, refresh_text as Text) as Bool
+  let record as Map[Any, Any] be token_by_digest(db, refresh_text).
+  if len(record) == 0 then
+    return false.
+  end
+  orm.update(db, "refresh_tokens", values.text_of(record, "id", ""), {"revoked": true}).
+  return true.
+end
+
+function active_sessions(db as Db, user as Text) as List[Any]
+  let out as List[Any] be [].
+  for row in orm.all(db, "refresh_tokens") do
+    let record as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(record, "user", "") == user and not values.bool_of(record, "revoked", false) then
+      Collections.push(out, {
+        "id": values.text_of(record, "id", ""),
+        "issued_at": values.text_of(record, "created_at", ""),
+        "used": values.bool_of(record, "used", false)
+      }).
+    end
+  end
+  return out.
+end
+
+function change_password(db as Db, id as Text, current as Text, next_text as Text) as Bool
+  let user as Map[Any, Any] be orm.get(db, "users", id).
+  if len(user) == 0 then
+    return false.
+  end
+  if not password.verify(current, values.text_of(user, "password_hash", "")) then
+    return false.
+  end
+  let problems as List[Any] be validate.password_errors(next_text).
+  if len(problems) > 0 then
+    raise "weak password: " + Conversion.expect_text(problems[0]).
+  end
+  orm.update(db, "users", id, {"password_hash": password.hash_with(next_text, 24)}).
+  revoke_all(db, id).
+  audit(db, values.text_of(user, "email", ""), "password_change", "all sessions revoked").
+  return true.
+end
+
+function public_user(user as Map[Any, Any]) as Map[Any, Any]
+  return {
+    "id": values.text_of(user, "id", ""),
+    "email": values.text_of(user, "email", ""),
+    "name": values.text_of(user, "name", ""),
+    "roles": values.list_of(user, "roles"),
+    "scopes": scopes_for(values.list_of(user, "roles")),
+    "locked": values.int_of(user, "locked_until", 0) > values.now_ms()
+  }.
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-auth-schema", "up": function() as Void
+      schema.define(db, "users", REGISTER_SPEC).
+      schema.define(db, "refresh_tokens", {"user": {"type": "text"}, "digest": {"type": "text"}}).
+      schema.define(db, "audit", {"email": {"type": "text"}, "action": {"type": "text"}}).
+    end}
+  ]).
+end
+
+function seed(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  register(db, "admin@example.com", "Ada Admin", "PooriaDemo2026").
+  let admin as Map[Any, Any] be user_by_email(db, "admin@example.com").
+  orm.update(db, "users", values.text_of(admin, "id", ""), {"roles": ["admin"]}).
+  register(db, "member@example.com", "Mia Member", "PooriaDemo2026").
+  return true.
+end
+
+function build(db as Db, secret as Text, log as Bool) as Map[Any, Any]
+  let r be api.router({
+    "title": "POORIA Identity API",
+    "version": "1.0.0",
+    "description": "Registration, lockout-protected login, JWT access tokens, rotating refresh tokens, password change and admin user management.",
+    "secret": secret,
+    "log": log,
+    "rate": 240
+  }).
+  api.health(r).
+
+  api.post(r, "/api/v1/register", "Create an account", "", function(req as Request) as Map[Any, Any]
+    let clean as Map[Any, Any] be validate.require_valid(API.body_object(req), REGISTER_SPEC, false).
+    let resp as Map[Any, Any] be API.bad_request("registration failed").
+    attempt
+      let user as Map[Any, Any] be register(db, values.text_of(clean, "email", ""), values.text_of(clean, "name", ""), values.text_of(clean, "password", "")).
+      set resp to API.created(public_user(user)).
+    rescue e as Error
+      if Strings.starts_with(e.message, "conflict: ") then
+        set resp to API.conflict(Strings.slice(e.message, 10, Strings.length(e.message))).
+      else
+        set resp to API.bad_request(Strings.slice(e.message, 14, Strings.length(e.message))).
+      end
+    end
+    return resp.
+  end).
+
+  api.post(r, "/api/v1/login", "Exchange credentials for tokens", "", function(req as Request) as Map[Any, Any]
+    let clean as Map[Any, Any] be validate.require_valid(API.body_object(req), LOGIN_SPEC, false).
+    let result as Map[Any, Any] be login(db, values.text_of(clean, "email", ""), values.text_of(clean, "password", "")).
+    let status as Text be values.text_of(result, "status", "bad").
+    if status == "locked" then
+      return API.fail(423, "account_locked", "too many failed attempts; try again in " + to_text(values.int_of(result, "retry_after", 0)) + " seconds").
+    end
+    if status != "ok" then
+      return API.unauthorized("invalid email or password").
+    end
+    return API.ok(issue_tokens(db, values.map_of(result, "user"), secret)).
+  end).
+
+  api.post(r, "/api/v1/refresh", "Rotate a refresh token for a new token pair", "", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let supplied as Text be values.text_of(body, "refresh_token", "").
+    if supplied == "" then
+      return API.bad_request("refresh_token is required").
+    end
+    attempt
+      return API.ok(rotate(db, supplied, secret)).
+    rescue e as Error
+      return API.unauthorized(e.message).
+    end
+  end).
+
+  api.get(r, "/api/v1/me", "Current account", "auth:user", function(req as Request) as Map[Any, Any]
+    let user as Map[Any, Any] be orm.get(db, "users", guard.subject(req)).
+    if len(user) == 0 then
+      return API.unauthorized("account no longer exists").
+    end
+    return API.ok(public_user(user)).
+  end).
+
+  api.get(r, "/api/v1/sessions", "Active refresh sessions for the caller", "auth:user", function(req as Request) as Map[Any, Any]
+    let rows as List[Any] be active_sessions(db, guard.subject(req)).
+    return API.ok({"count": len(rows), "sessions": rows}).
+  end).
+
+  api.post(r, "/api/v1/logout", "Revoke a refresh token", "auth:user", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let supplied as Text be values.text_of(body, "refresh_token", "").
+    if revoke_one(db, supplied) then
+      return API.ok({"revoked": true}).
+    end
+    return API.not_found("no such refresh token").
+  end).
+
+  api.post(r, "/api/v1/password", "Change the password and revoke every session", "auth:user", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let missing as List[Any] be API.missing_fields(body, ["current_password", "new_password"]).
+    if len(missing) > 0 then
+      return API.bad_request("missing fields: " + Strings.join(missing, ", ")).
+    end
+    let changed as Bool be change_password(db, guard.subject(req), values.text_of(body, "current_password", ""), values.text_of(body, "new_password", "")).
+    if not changed then
+      return API.unauthorized("current password is wrong").
+    end
+    return API.ok({"changed": true, "sessions_revoked": true}).
+  end).
+
+  api.get(r, "/api/v1/admin/users", "List accounts (admin)", "auth:admin", function(req as Request) as Map[Any, Any]
+    let rows as List[Any] be [].
+    for row in orm.all(db, "users") do
+      Collections.push(rows, public_user(Conversion.expect_map(row))).
+    end
+    return api.list_response(req, rows, ["email", "name"]).
+  end).
+
+  api.post(r, "/api/v1/admin/users/:id/lock", "Lock or unlock an account (admin)", "auth:admin", function(req as Request) as Map[Any, Any]
+    let user as Map[Any, Any] be orm.get(db, "users", req.params["id"]).
+    if len(user) == 0 then
+      return API.not_found("no such account").
+    end
+    let body as Map[Any, Any] be API.body_object(req).
+    let lock as Bool be values.bool_of(body, "lock", true).
+    let until as Int be 0.
+    if lock then
+      set until to values.now_ms() + LOCK_MS.
+    end
+    let updated as Map[Any, Any] be orm.update(db, "users", req.params["id"], {"locked_until": until, "failures": 0}).
+    audit(db, values.text_of(updated, "email", ""), "admin_lock", to_text(lock)).
+    return API.ok(public_user(updated)).
+  end).
+
+  api.get(r, "/api/v1/admin/audit", "Recent security events (admin)", "auth:admin", function(req as Request) as Map[Any, Any]
+    let rows as List[Any] be orm.all(db, "audit").
+    return api.list_response(req, rows, ["email", "action"]).
+  end).
+
+  api.install_docs(r).
+  return r.app.
+end

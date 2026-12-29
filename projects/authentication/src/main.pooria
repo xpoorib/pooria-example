@@ -1,0 +1,25 @@
+# Entry point for the authentication service.
+#
+#   por run projects/authentication/src/main.pooria
+#   curl -X POST localhost:8085/api/v1/login -H 'content-type: application/json' \
+#        -d '{"email":"admin@example.com","password":"PooriaDemo2026"}'
+#   open http://localhost:8085/api/docs
+
+use Strings.
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA Identity",
+  "port": 8085,
+  "db_path": "./data/authentication.db"
+}).
+let db be bootstrap.open_db(cfg).
+let applied be app.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+if app.seed(db) then
+  print("[seed] accounts: admin@example.com (admin) and member@example.com (member), password PooriaDemo2026").
+end
+bootstrap.serve(app.build(db, cfg.secret, true), cfg, "API docs: " + cfg.base_url + "/api/docs").
