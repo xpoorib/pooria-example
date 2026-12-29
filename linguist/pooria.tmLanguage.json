@@ -1,0 +1,98 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "POORIA",
+  "scopeName": "source.poria",
+  "fileTypes": ["pooria"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#annotations" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#declarations" },
+    { "include": "#modules" },
+    { "include": "#types" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.pooria",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.pooria",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.pooria", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.integer.pooria", "match": "\\b\\d+\\b" },
+        { "name": "constant.numeric.float.pooria", "match": "\\b\\d+\\.\\d+\\b" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.pooria",
+          "match": "\\b(if|then|else|end|while|do|for|from|to|by|in|break|continue|return|attempt|rescue|raise)\\b"
+        },
+        {
+          "name": "storage.modifier.pooria",
+          "match": "\\b(let|fix|set|use|as|type|native|function|of)\\b"
+        },
+        {
+          "name": "constant.language.pooria",
+          "match": "\\b(true|false|nil)\\b"
+        },
+        {
+          "name": "keyword.operator.pooria",
+          "match": "(==|!=|<=|>=|<|>|\\+|-|\\*|/|%|\\band\\b|\\bor\\b|\\bnot\\b)"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "entity.name.function.pooria",
+          "match": "\\b(function)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.function.pooria" }, "2": { "name": "entity.name.function.pooria" } }
+        },
+        {
+          "name": "entity.name.type.pooria",
+          "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.pooria" }, "2": { "name": "entity.name.type.pooria" } }
+        }
+      ]
+    },
+    "modules": {
+      "patterns": [
+        {
+          "name": "keyword.control.import.pooria",
+          "match": "\\buse\\s+\\\"[^\\\"]+\\\""
+        },
+        {
+          "name": "support.namespace.pooria",
+          "match": "\\buse\\s+[A-Z][A-Za-z0-9_]*\\."
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.pooria",
+          "match": "\\b(Int|Num|Bool|Text|Void|Nil|Any|Func|Error|List|Map)\\b"
+        }
+      ]
+    }
+  }
+}
