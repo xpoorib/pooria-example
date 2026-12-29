@@ -154,6 +154,20 @@ Unknown paths never reach middleware, so an API cannot translate them into its e
 JSON envelope. Consequence, documented in `docs/api.md`: a wrong method on a known path yields that
 404 instead of a 405.
 
+## 13. `Strings.slice` silently returns empty text on a reversed range — rough edge
+
+`Strings.slice(text, start, end)` does not fault when `end < start`; it returns `""`. Combined with
+two independent `random.int_below` draws this produced a password generator that lost its digit
+class about half the time, and a test that failed roughly one run in eight.
+
+```pooria
+Strings.slice("abcdefgh", 5, 3).   # "" — no error, no warning
+```
+
+**Workaround.** Draw one index and pass `at, at + 1`. The CLI toolkit's generator now does that, and
+its test checks fifty draws against every character class instead of asserting one lucky sample —
+see the `cli-toolkit` fix in this repository's history.
+
 ---
 
 ## What this audit does not claim
