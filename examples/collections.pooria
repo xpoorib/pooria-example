@@ -1,0 +1,37 @@
+# Collections and maps: counting, sorting, grouping.
+#
+#   por run examples/collections.pooria
+
+use Strings.
+use Conversion.
+use Collections.
+use "../frameworks/core/values".
+
+fix SENTENCE be "the verifier reads the bytecode and the vm runs the bytecode".
+
+let counts as Map[Text, Int] be {}.
+for word in Strings.split(SENTENCE, " ") do
+  let w as Text be Conversion.expect_text(word).
+  if Collections.has(counts, w) then
+    set counts[w] to counts[w] + 1.
+  else
+    set counts[w] to 1.
+  end
+end
+
+let keys as List[Any] be Collections.keys(counts).
+let sorted as List[Any] be Collections.sort(keys).
+print("distinct words: " + to_text(len(sorted))).
+for k in sorted do
+  let word as Text be Conversion.expect_text(k).
+  if counts[word] > 1 then
+    print("  " + word + " x" + to_text(counts[word])).
+  end
+end
+
+let docs as List[Any] be [
+  {"opcode": "LOAD", "stack": 1},
+  {"opcode": "ADD", "stack": -1},
+  {"opcode": "LOAD", "stack": 1}
+].
+print("docs by opcode: " + to_text(values.count_by(docs, "opcode"))).

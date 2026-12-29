@@ -1,0 +1,24 @@
+# The smallest useful POORIA program: text, numbers, a function and a loop.
+#
+#   por run examples/hello.pooria
+
+use Strings.
+
+function banner(title as Text) as Text
+  let line as Text be Strings.repeat("=", Strings.length(title) + 4).
+  return line + "\n  " + title + "\n" + line.
+end
+
+print(banner("POORIA examples")).
+
+fix NAMES be ["Ada", "Grace", "Alan"].
+for name in NAMES do
+  let who as Text be to_text(name).
+  print("hello, " + who + " (" + to_text(Strings.length(who)) + " letters)").
+end
+
+let total as Int be 0.
+for i from 1 to 10 do
+  set total to total + i.
+end
+print("sum 1..10 = " + to_text(total)).

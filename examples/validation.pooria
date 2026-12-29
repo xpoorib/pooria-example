@@ -1,0 +1,38 @@
+# Declarative validation and password policy, printed step by step.
+#
+#   por run examples/validation.pooria
+
+use Conversion.
+use Collections.
+use "../frameworks/validation/validate".
+use "../frameworks/core/values".
+
+let spec as Map[Any, Any] be {
+  "email": {"required": true, "type": "text", "email": true, "trim": true},
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 40, "trim": true},
+  "plan": {"type": "text", "one_of": ["free", "pro", "team"]},
+  "seats": {"type": "int", "min": 1, "max": 200}
+}.
+
+function report(label as Text, input as Map[Any, Any]) as Void
+  let result as Map[Any, Any] be validate.check(input, spec, false).
+  if values.bool_of(result, "ok", false) then
+    let clean as Map[Any, Any] be values.map_of(result, "values").
+    print(label + ": accepted -> " + to_text(clean)).
+  else
+    print(label + ": rejected -> " + validate.first_error(result)).
+  end
+end
+
+report("good", {"email": "ada@example.com", "name": "Ada", "plan": "pro", "seats": 4}).
+report("bad email", {"email": "ada@", "name": "Ada"}).
+report("bad plan", {"email": "ada@example.com", "name": "Ada", "plan": "platinum"}).
+report("bad seats", {"email": "ada@example.com", "name": "Ada", "seats": 500}).
+
+let weak as List[Any] be validate.password_errors("short").
+print("password policy on 'short': " + to_text(len(weak)) + " problem(s)").
+for p in weak do
+  print("  - " + Conversion.expect_text(p)).
+end
+let strong as List[Any] be validate.password_errors("PooriaDemo2026").
+print("password policy on 'PooriaDemo2026': " + to_text(len(strong)) + " problem(s)").
