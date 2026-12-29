@@ -1,0 +1,463 @@
+# File manager: a small personal drive that stores text files in the POORIA
+# database, with per-user quotas, owner checks, public sharing and an audit
+# trail.
+#
+# Ownership is checked on every read and delete: a private file is only
+# visible to its owner (or an admin). Uploads are validated by name before
+# they touch storage, so "../" and leading slashes cannot forge a path, and a
+# quota is enforced from the sum of the caller's existing file sizes.
+
+use Web.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/query".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+
+
+
+
+
+
+
+
+# Reject anything that could escape the logical folder: no separators, no
+# parent hops, no control characters.
+
+
+
+
+
+# Store a file for `owner`. Raises a message the route renders when the name
+# is unsafe or the quota would be exceeded.
+
+
+# A POORIA DB record must stay under ~3.4 KB, so file contents are stored in
+# 2 KB chunks in the `chunks` collection and reassembled on download.
+
+
+
+
+
+
+
+
+
+
+
+
+# Reassemble a file from its chunks, in order.
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["files:read", "files:write", "files:admin"],
+  "member": ["files:read", "files:write"]
+}.
+
+let QUOTA_BYTES be 65536.
+
+let CHUNK_SIZE be 2048.
+
+let FILE_SPEC as Map[Any, Any] be {
+  "name": {"required": true, "type": "text", "min_len": 1, "max_len": 120, "trim": true},
+  "content": {"required": true, "type": "text", "max_len": 30000}
+}.
+
+function open_store(path as Text) as Db
+  return DB.open(path).
+end
+
+function close_store(db as Db) as Void
+  DB.close(db).
+end
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+function safe_name(name as Text) as Bool
+  if name == "" or Strings.length(name) > 120 then
+    return false.
+  end
+  if Strings.contains(name, "/") or Strings.contains(name, "\\") then
+    return false.
+  end
+  if Strings.contains(name, "..") then
+    return false.
+  end
+  return not Strings.starts_with(name, ".").
+end
+
+function mime_for(name as Text) as Text
+  let lower as Text be Strings.lower(name).
+  if Strings.ends_with(lower, ".json") then
+    return "application/json; charset=utf-8".
+  end
+  if Strings.ends_with(lower, ".md") then
+    return "text/markdown; charset=utf-8".
+  end
+  if Strings.ends_with(lower, ".csv") then
+    return "text/csv; charset=utf-8".
+  end
+  if Strings.ends_with(lower, ".pooria") then
+    return "text/plain; charset=utf-8".
+  end
+  return "text/plain; charset=utf-8".
+end
+
+function files_of(db as Db, owner as Text) as List[Any]
+  let out as List[Any] be [].
+  for row in orm.all(db, "files") do
+    let file as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(file, "owner", "") == owner or values.bool_of(file, "public", false) then
+      Collections.push(out, file).
+    end
+  end
+  return query.sort_by(out, "name", false).
+end
+
+function used_bytes(db as Db, owner as Text) as Int
+  let total be 0.
+  for row in orm.all(db, "files") do
+    let file as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(file, "owner", "") == owner then
+      set total to total + values.int_of(file, "size", 0).
+    end
+  end
+  return total.
+end
+
+function audit(db as Db, owner as Text, action as Text, detail as Text) as Void
+  orm.put(db, "audit", {
+    "owner": owner,
+    "action": action,
+    "detail": values.truncate(detail, 160),
+    "at": values.iso_now()
+  }).
+end
+
+function read_content(db as Db, file_id as Text) as Text
+  let parts as List[Any] be [].
+  for row in orm.all(db, "chunks") do
+    let chunk as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(chunk, "file_id", "") == file_id then
+      Collections.push(parts, chunk).
+    end
+  end
+  let ordered as List[Any] be query.sort_by(parts, "index", false).
+  let out as Text be "".
+  for c in ordered do
+    let chunk as Map[Any, Any] be Conversion.expect_map(c).
+    set out to out + values.text_of(chunk, "text", "").
+  end
+  return out.
+end
+
+function drop_chunks(db as Db, file_id as Text) as Void
+  for row in orm.all(db, "chunks") do
+    let chunk as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(chunk, "file_id", "") == file_id then
+      orm.remove(db, "chunks", values.text_of(chunk, "id", "")).
+    end
+  end
+end
+
+function store_chunks(db as Db, file_id as Text, content as Text) as Int
+  let total as Int be Strings.length(content).
+  let written be 0.
+  let index be 0.
+  let at be 0.
+  while at < total do
+    let stop as Int be at + CHUNK_SIZE.
+    if stop > total then
+      set stop to total.
+    end
+    orm.put(db, "chunks", {"file_id": file_id, "index": index, "text": Strings.slice(content, at, stop)}).
+    set written to written + 1.
+    set index to index + 1.
+    set at to stop.
+  end
+  return written.
+end
+
+function store_file(db as Db, owner as Text, name as Text, content as Text, public_file as Bool) as Map[Any, Any]
+  if not safe_name(name) then
+    raise "invalid file name: use letters, digits, dots and dashes (no slashes or '..')".
+  end
+  let size as Int be Strings.length(content).
+  if used_bytes(db, owner) + size > QUOTA_BYTES then
+    raise "quota exceeded: " + to_text(QUOTA_BYTES) + " bytes per account".
+  end
+  let file as Map[Any, Any] be orm.put(db, "files", {
+    "name": name,
+    "owner": owner,
+    "size": size,
+    "mime": mime_for(name),
+    "public": public_file
+  }).
+  let chunks as Int be store_chunks(db, values.text_of(file, "id", ""), content).
+  set file["chunks"] to chunks.
+  audit(db, owner, "upload", name + " (" + to_text(size) + " bytes, " + to_text(chunks) + " chunks)").
+  return file.
+end
+
+function can_read(file as Map[Any, Any], subject as Text, is_admin as Bool) as Bool
+  if is_admin then
+    return true.
+  end
+  if values.bool_of(file, "public", false) then
+    return true.
+  end
+  return values.text_of(file, "owner", "") == subject.
+end
+
+function can_write(file as Map[Any, Any], subject as Text, is_admin as Bool) as Bool
+  if is_admin then
+    return true.
+  end
+  return values.text_of(file, "owner", "") == subject.
+end
+
+function nav_for(req as Request) as List[Any]
+  let items as List[Any] be [{"href": "/", "label": "Files"}].
+  if sessionauth.signed_in(req) then
+    Collections.push(items, {"href": "/audit", "label": "Activity"}).
+    Collections.push(items, {"href": "/logout", "label": "Sign out"}).
+  else
+    Collections.push(items, {"href": "/login", "label": "Sign in"}).
+  end
+  return items.
+end
+
+function render(db as Db, req as Request, title as Text, content as Text) as Map[Any, Any]
+  let who as Text be "guest".
+  if sessionauth.signed_in(req) then
+    let record as Map[Any, Any] be orm.get(db, "users", sessionauth.subject(req)).
+    set who to values.text_of(record, "name", "member").
+  end
+  return html.respond({
+    "title": title,
+    "site": "POORIA Drive",
+    "nav": nav_for(req),
+    "active": "Files",
+    "who": who,
+    "footer": "A file manager written in POORIA - text files up to 30 KB each"
+  }, content).
+end
+
+function form_get(form as Map[Text, Text], name as Text) as Text
+  if Collections.has(form, name) then
+    return form[name].
+  end
+  return "".
+end
+
+function build(db as Db, log as Bool) as Map[Any, Any]
+  let app as Map[Any, Any] be Web.app().
+  if log then
+    Web.middleware(app, function(req as Request, next as Func) as Map[Any, Any]
+      let started as Int be values.now_ms().
+      let resp as Map[Any, Any] be Conversion.expect_map(next(req)).
+      print(req.method + " " + req.path + " -> " + to_text(values.int_of(resp, "status", 0)) + " (" + to_text(values.now_ms() - started) + " ms)").
+      return resp.
+    end).
+  end
+  Web.middleware(app, sessionauth.middleware()).
+
+  Web.get(app, "/static/app.css", function(req as Request) as Map[Any, Any]
+    return Web.add_header(Web.response(200, html.css()), "content-type", "text/css; charset=utf-8").
+  end).
+
+  Web.get(app, "/", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:read").
+    let subject as Text be sessionauth.subject(req).
+    let files as List[Any] be files_of(db, subject).
+    let rows as List[Any] be [].
+    for f in files do
+      let file as Map[Any, Any] be Conversion.expect_map(f).
+      let id as Text be values.text_of(file, "id", "").
+      let visibility as Text be "private".
+      if values.bool_of(file, "public", false) then
+        set visibility to "public".
+      end
+      Collections.push(rows, [
+        {"html": html.link("/f/" + id, values.text_of(file, "name", ""))},
+        to_text(values.int_of(file, "size", 0)) + " B",
+        visibility,
+        to_text(values.text_of(file, "owner", "") == subject),
+        html.date_human(values.text_of(file, "created_at", ""))
+      ]).
+    end
+    let token as Text be sessionauth.csrf_field(req).
+    let upload as Text be html.form("/upload", "post", token + html.field("File name", html.input("name", "text", "", "notes.md")) + html.field("Contents", html.textarea("content", "", 6)) + html.field("Visibility", html.select("public", [{"value": "false", "label": "Private"}, {"value": "true", "label": "Public"}], "false")) + html.button("Upload")).
+    let quota as Text be html.card("Quota", to_text(used_bytes(db, subject)) + " / " + to_text(QUOTA_BYTES) + " bytes", "text files only") + html.card("Files", to_text(len(files)), "including public files from others").
+    let content as Text be html.h1("Files", "") + "<div class=\"grid\">" + quota + "</div>" + html.table(["Name", "Size", "Visibility", "Mine", "Uploaded"], rows) + "<h2>Upload</h2>" + upload.
+    return render(db, req, "Files", content).
+  end).
+
+  Web.post(app, "/upload", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:write").
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let public_file as Bool be form_get(form, "public") == "true".
+    let checked as Map[Any, Any] be validate.check({"name": form_get(form, "name"), "content": form_get(form, "content")}, FILE_SPEC, false).
+    if not values.bool_of(checked, "ok", false) then
+      let content as Text be html.flash(validate.first_error(checked), true) + html.h1("Upload failed", "") + "<p><a href=\"/\">Back</a></p>".
+      return render(db, req, "Upload", content).
+    end
+    let clean as Map[Any, Any] be values.map_of(checked, "values").
+    let problem as Text be "".
+    let created as Map[Any, Any] be {}.
+    attempt
+      set created to store_file(db, sessionauth.subject(req), values.text_of(clean, "name", ""), values.text_of(clean, "content", ""), public_file).
+    rescue e as Error
+      set problem to e.message.
+    end
+    if problem != "" then
+      let content as Text be html.flash(problem, true) + html.h1("Upload failed", "") + "<p><a href=\"/\">Back</a></p>".
+      return render(db, req, "Upload", content).
+    end
+    return Web.redirect("/f/" + values.text_of(created, "id", "")).
+  end).
+
+  Web.get(app, "/f/:id", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:read").
+    let file as Map[Any, Any] be orm.get(db, "files", req.params["id"]).
+    if len(file) == 0 then
+      return Web.not_found().
+    end
+    let subject as Text be sessionauth.subject(req).
+    let is_admin as Bool be sessionauth.has_scope(req, "files:admin").
+    if not can_read(file, subject, is_admin) then
+      return Web.add_header(Web.response(403, html.page({"title": "Forbidden", "site": "POORIA Drive"}, html.h1("Forbidden", "This file belongs to another account."))), "content-type", "text/html; charset=utf-8").
+    end
+    audit(db, subject, "download", values.text_of(file, "name", "")).
+    let resp as Map[Any, Any] be Web.response(200, read_content(db, req.params["id"])).
+    set resp to Web.add_header(resp, "content-type", values.text_of(file, "mime", "text/plain; charset=utf-8")).
+    return Web.add_header(resp, "content-disposition", "inline; filename=\"" + values.text_of(file, "name", "file") + "\"").
+  end).
+
+  Web.post(app, "/f/:id/delete", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:write").
+    let file as Map[Any, Any] be orm.get(db, "files", req.params["id"]).
+    if len(file) == 0 then
+      return Web.not_found().
+    end
+    let subject as Text be sessionauth.subject(req).
+    if not can_write(file, subject, sessionauth.has_scope(req, "files:admin")) then
+      return Web.add_header(Web.response(403, html.page({"title": "Forbidden", "site": "POORIA Drive"}, html.h1("Forbidden", "Only the owner can delete this file."))), "content-type", "text/html; charset=utf-8").
+    end
+    orm.remove(db, "files", req.params["id"]).
+    drop_chunks(db, req.params["id"]).
+    audit(db, subject, "delete", values.text_of(file, "name", "")).
+    return Web.redirect("/").
+  end).
+
+  Web.post(app, "/f/:id/share", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:write").
+    let file as Map[Any, Any] be orm.get(db, "files", req.params["id"]).
+    if len(file) == 0 then
+      return Web.not_found().
+    end
+    let subject as Text be sessionauth.subject(req).
+    if not can_write(file, subject, sessionauth.has_scope(req, "files:admin")) then
+      return Web.add_header(Web.response(403, html.page({"title": "Forbidden", "site": "POORIA Drive"}, html.h1("Forbidden", "Only the owner can share this file."))), "content-type", "text/html; charset=utf-8").
+    end
+    let next_public as Bool be not values.bool_of(file, "public", false).
+    orm.update(db, "files", req.params["id"], {"public": next_public}).
+    audit(db, subject, "share", values.text_of(file, "name", "") + " -> public=" + to_text(next_public)).
+    return Web.redirect("/").
+  end).
+
+  Web.get(app, "/audit", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "files:read").
+    let subject as Text be sessionauth.subject(req).
+    let rows as List[Any] be [].
+    for row in orm.all(db, "audit") do
+      let entry as Map[Any, Any] be Conversion.expect_map(row).
+      if values.text_of(entry, "owner", "") == subject then
+        Collections.push(rows, [values.text_of(entry, "action", ""), values.text_of(entry, "detail", ""), html.date_human(values.text_of(entry, "at", ""))]).
+      end
+    end
+    return render(db, req, "Activity", html.h1("Your activity", to_text(len(rows)) + " events") + html.table(["Action", "Detail", "When"], rows)).
+  end).
+
+  sessionauth.install(app, "/",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return scopes_for(roles).
+    end).
+
+  return app.
+end
+
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  return orm.put(db, "users", {
+    "email": Strings.lower(email),
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16)
+  }).
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-drive-schema", "up": function() as Void
+      schema.define(db, "users", {"email": {"type": "text"}, "name": {"type": "text"}}).
+      schema.define(db, "files", FILE_SPEC).
+      schema.define(db, "chunks", {"file_id": {"type": "text"}, "index": {"type": "int"}}).
+      schema.define(db, "audit", {"owner": {"type": "text"}, "action": {"type": "text"}}).
+    end}
+  ]).
+end
+
+function seed_files(db as Db, owner as Text) as Bool
+  if orm.count(db, "files") > 0 then
+    return false.
+  end
+  store_file(db, owner, "readme.md", "# Shared notes\n\nThis file is public: every signed-in member can read it.", true).
+  store_file(db, owner, "todo.txt", "rotate the demo secret\ntrim the audit log", false).
+  return true.
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  create_user(db, "admin@example.com", "Ada Admin", "PooriaDemo2026", ["admin"]).
+  create_user(db, "member@example.com", "Casey Member", "PooriaDemo2026", ["member"]).
+  create_user(db, "other@example.com", "Otto Other", "PooriaDemo2026", ["member"]).
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let users as Bool be seed_users(db).
+  let admin as Map[Any, Any] be user_by_email(db, "admin@example.com").
+  let files as Bool be seed_files(db, values.text_of(admin, "id", "")).
+  return users or files.
+end

@@ -1,0 +1,435 @@
+# Product analytics: an ingestion API, an aggregation layer and a dashboard
+# that renders its charts as inline SVG.
+#
+# Events are appended, never updated. Aggregations are computed on read from
+# day buckets, which keeps the writer simple and makes every number in the
+# dashboard reproducible from the raw events (there is no pre-aggregated
+# cache to drift).
+
+use Web.
+use API.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use "../../../frameworks/api/api".
+use "../../../frameworks/auth/guard".
+use "../../../frameworks/auth/token".
+use "../../../frameworks/web/html".
+use "../../../frameworks/web/sessionauth".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/orm/schema".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/auth/rbac".
+use "../../../frameworks/core/values".
+use "../../../frameworks/validation/validate".
+
+
+
+
+
+
+
+
+# ---- ingestion ------------------------------------------------------------
+
+
+
+
+
+# Funnel: distinct users who performed each step inside the window. Steps are
+# counted independently (not as a strict sequence) and the docs say so.
+
+
+# ---- SVG chart ------------------------------------------------------------
+
+# Horizontal-free bar chart: one bar per day, height proportional to the
+# maximum count in the window. No JavaScript, no chart library.
+
+let ROLES as Map[Any, Any] be {
+  "admin": ["analytics:read", "analytics:write"],
+  "collector": ["analytics:write"]
+}.
+
+let EVENT_SPEC as Map[Any, Any] be {
+  "name": {"required": true, "type": "text", "min_len": 2, "max_len": 60, "trim": true},
+  "user": {"type": "text", "max_len": 60, "trim": true}
+}.
+
+function open_store(path as Text) as Db
+  return DB.open(path).
+end
+
+function close_store(db as Db) as Void
+  DB.close(db).
+end
+
+function scopes_for(roles as List[Any]) as List[Any]
+  return rbac.expand(ROLES, roles).
+end
+
+function user_by_email(db as Db, email as Text) as Map[Any, Any]
+  return orm.find_by(db, "users", "email", Strings.lower(email)).
+end
+
+function authenticate(db as Db, email as Text, secret_text as Text) as Map[Any, Any]
+  let user as Map[Any, Any] be user_by_email(db, email).
+  if len(user) == 0 then
+    return {}.
+  end
+  if not password.verify(secret_text, values.text_of(user, "password_hash", "")) then
+    return {}.
+  end
+  return user.
+end
+
+function record_event(db as Db, name as Text, user as Text, props as Map[Any, Any]) as Map[Any, Any]
+  if Strings.length(name) < 2 or Strings.length(name) > 60 then
+    raise "event name must be 2..60 characters".
+  end
+  let now as Int be values.now_ms().
+  return orm.put(db, "events", {
+    "name": name,
+    "user": user,
+    "day": values.day_key(now),
+    "at": values.iso(now),
+    "props": props
+  }).
+end
+
+function events_since(db as Db, days as Int) as List[Any]
+  let cutoff as Text be values.day_key(values.now_ms() - days * 86400000).
+  let out as List[Any] be [].
+  for row in orm.all(db, "events") do
+    let event as Map[Any, Any] be Conversion.expect_map(row).
+    if values.text_of(event, "day", "") >= cutoff then
+      Collections.push(out, event).
+    end
+  end
+  return out.
+end
+
+function distinct(docs as List[Any], field as Text) as Int
+  let seen as Map[Any, Any] be {}.
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let value as Text be values.text_of(doc, field, "").
+    if value != "" then
+      set seen[value] to true.
+    end
+  end
+  return len(seen).
+end
+
+function overview(db as Db, days as Int) as Map[Any, Any]
+  let events as List[Any] be events_since(db, days).
+  let by_day as List[Any] be values.count_by(events, "day").
+  let by_name as List[Any] be values.count_by(events, "name").
+  return {
+    "window_days": days,
+    "events": len(events),
+    "unique_users": distinct(events, "user"),
+    "by_day": by_day,
+    "by_name": by_name
+  }.
+end
+
+function funnel(db as Db, steps as List[Any], days as Int) as Map[Any, Any]
+  let events as List[Any] be events_since(db, days).
+  let rows as List[Any] be [].
+  let previous be -1.
+  for s in steps do
+    let step as Text be Conversion.expect_text(s).
+    let matching as List[Any] be [].
+    for e in events do
+      let event as Map[Any, Any] be Conversion.expect_map(e).
+      if values.text_of(event, "name", "") == step then
+        Collections.push(matching, event).
+      end
+    end
+    let users as Int be distinct(matching, "user").
+    let rate as Num be 0.0.
+    if previous > 0 then
+      let ratio as Num be Conversion.expect_num(users) / Conversion.expect_num(previous).
+      set rate to values.round2(ratio * 100.0).
+    end
+    if previous == -1 then
+      set rate to 100.0.
+    end
+    Collections.push(rows, {"step": step, "users": users, "conversion_from_previous": rate}).
+    set previous to users.
+  end
+  return {"window_days": days, "steps": rows}.
+end
+
+function csv_export(db as Db) as Text
+  let out as Text be "at,name,user,day\n".
+  for row in orm.all(db, "events") do
+    let event as Map[Any, Any] be Conversion.expect_map(row).
+    set out to out + values.text_of(event, "at", "") + "," + values.text_of(event, "name", "") + "," + values.text_of(event, "user", "") + "," + values.text_of(event, "day", "") + "\n".
+  end
+  return out.
+end
+
+function bar_chart(rows as List[Any], width as Int, height as Int) as Text
+  if len(rows) == 0 then
+    return "<p class=\"muted\">No data in this window.</p>".
+  end
+  let most be 1.
+  for r in rows do
+    let pair as List[Any] be Conversion.expect_list(r).
+    let count as Int be Conversion.expect_int(pair[1]).
+    if count > most then
+      set most to count.
+    end
+  end
+  let slot as Int be width / len(rows).
+  let bar as Int be slot - 6.
+  if bar < 4 then
+    set bar to 4.
+  end
+  let svg as Text be "<svg viewBox=\"0 0 " + to_text(width) + " " + to_text(height + 24) + "\" width=\"100%\" height=\"" + to_text(height + 24) + "\" role=\"img\" aria-label=\"events per day\">".
+  let i be 0.
+  for r in rows do
+    let pair as List[Any] be Conversion.expect_list(r).
+    let day as Text be Conversion.expect_text(pair[0]).
+    let count as Int be Conversion.expect_int(pair[1]).
+    let bar_height as Int be count * height / most.
+    let x as Int be i * slot + 3.
+    let y as Int be height - bar_height.
+    set svg to svg + "<rect x=\"" + to_text(x) + "\" y=\"" + to_text(y) + "\" width=\"" + to_text(bar) + "\" height=\"" + to_text(bar_height) + "\" fill=\"#1E90FF\"><title>" + html.escape(day) + ": " + to_text(count) + "</title></rect>".
+    set svg to svg + "<text x=\"" + to_text(x) + "\" y=\"" + to_text(height + 16) + "\" font-size=\"9\" fill=\"#666\">" + html.escape(Strings.slice(day, 5, 10)) + "</text>".
+    set i to i + 1.
+  end
+  return svg + "</svg>".
+end
+
+function table_rows(rows as List[Any], label as Text) as List[Any]
+  let out as List[Any] be [].
+  for r in rows do
+    let pair as List[Any] be Conversion.expect_list(r).
+    Collections.push(out, [Conversion.expect_text(pair[0]), to_text(Conversion.expect_int(pair[1]))]).
+  end
+  return out.
+end
+
+function nav_for(req as Request) as List[Any]
+  let items as List[Any] be [{"href": "/", "label": "Dashboard"}, {"href": "/api/docs", "label": "API"}].
+  if sessionauth.signed_in(req) then
+    Collections.push(items, {"href": "/logout", "label": "Sign out"}).
+  else
+    Collections.push(items, {"href": "/login", "label": "Sign in"}).
+  end
+  return items.
+end
+
+function render(db as Db, req as Request, title as Text, content as Text) as Map[Any, Any]
+  let who as Text be "guest".
+  if sessionauth.signed_in(req) then
+    let record as Map[Any, Any] be orm.get(db, "users", sessionauth.subject(req)).
+    set who to values.text_of(record, "name", "operator").
+  end
+  return html.respond({
+    "title": title,
+    "site": "POORIA Analytics",
+    "nav": nav_for(req),
+    "active": "Dashboard",
+    "who": who,
+    "footer": "Event analytics with SVG charts, written in POORIA"
+  }, content).
+end
+
+function query_days(req as Request) as Int
+  let raw as Text be Web.query_get(req, "days", "7").
+  let value as Int be 7.
+  attempt
+    set value to to_int(raw).
+  rescue e as Error
+    set value to 7.
+  end
+  if value < 1 then
+    return 1.
+  end
+  if value > 90 then
+    return 90.
+  end
+  return value.
+end
+
+function create_user(db as Db, email as Text, name as Text, secret_text as Text, roles as List[Any]) as Map[Any, Any]
+  return orm.put(db, "users", {
+    "email": Strings.lower(email),
+    "name": name,
+    "roles": roles,
+    "password_hash": password.hash_with(secret_text, 16)
+  }).
+end
+
+function migrate(db as Db) as List[Any]
+  return schema.migrate(db, [
+    {"name": "001-analytics-schema", "up": function() as Void
+      schema.define(db, "users", EVENT_SPEC).
+      schema.define(db, "events", EVENT_SPEC).
+    end}
+  ]).
+end
+
+function record_event_at(db as Db, name as Text, user as Text, at as Int) as Map[Any, Any]
+  return orm.put(db, "events", {
+    "name": name,
+    "user": user,
+    "day": values.day_key(at),
+    "at": values.iso(at),
+    "props": {}
+  }).
+end
+
+function seed_users(db as Db) as Bool
+  if orm.count(db, "users") > 0 then
+    return false.
+  end
+  create_user(db, "admin@example.com", "Ada Admin", "PooriaDemo2026", ["admin"]).
+  create_user(db, "collector@example.com", "Col Collector", "PooriaDemo2026", ["collector"]).
+  return true.
+end
+
+function build(db as Db, secret as Text, log as Bool) as Map[Any, Any]
+  let r be api.router({
+    "title": "POORIA Analytics API",
+    "version": "1.0.0",
+    "description": "Append-only event ingestion with read-time aggregation: totals, funnels and CSV export.",
+    "secret": secret,
+    "log": log,
+    "rate": 600
+  }).
+  Web.middleware(r.app, sessionauth.middleware()).
+  api.health(r).
+
+  api.post(r, "/api/v1/auth/login", "Exchange credentials for a bearer token", "", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let user as Map[Any, Any] be authenticate(db, values.text_of(body, "email", ""), values.text_of(body, "password", "")).
+    if len(user) == 0 then
+      return API.unauthorized("invalid email or password").
+    end
+    let roles as List[Any] be values.list_of(user, "roles").
+    return API.ok({
+      "token": token.sign({"sub": values.text_of(user, "id", ""), "scopes": scopes_for(roles)}, secret, 3600),
+      "token_type": "Bearer",
+      "expires_in": 3600
+    }).
+  end).
+
+  api.post(r, "/api/v1/events", "Record one event", "analytics:write", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let clean as Map[Any, Any] be validate.require_valid(body, EVENT_SPEC, false).
+    let props as Map[Any, Any] be {}.
+    if Collections.has(body, "props") then
+      set props to values.map_of(body, "props").
+    end
+    let event as Map[Any, Any] be record_event(db, values.text_of(clean, "name", ""), values.text_of(clean, "user", ""), props).
+    return API.created({"id": values.text_of(event, "id", ""), "day": values.text_of(event, "day", "")}).
+  end).
+
+  api.post(r, "/api/v1/events/batch", "Record up to 100 events in one call", "analytics:write", function(req as Request) as Map[Any, Any]
+    let body as Map[Any, Any] be API.body_object(req).
+    let incoming as List[Any] be values.list_of(body, "events").
+    if len(incoming) > 100 then
+      return API.bad_request("at most 100 events per batch").
+    end
+    let accepted be 0.
+    let rejected as List[Any] be [].
+    for item in incoming do
+      let event as Map[Any, Any] be Conversion.expect_map(item).
+      attempt
+        record_event(db, values.text_of(event, "name", ""), values.text_of(event, "user", ""), values.map_of(event, "props")).
+        set accepted to accepted + 1.
+      rescue e as Error
+        Collections.push(rejected, e.message).
+      end
+    end
+    return API.ok({"accepted": accepted, "rejected": rejected}).
+  end).
+
+  api.get(r, "/api/v1/metrics/overview", "Totals, daily buckets and event counts (--days)", "analytics:read", function(req as Request) as Map[Any, Any]
+    return API.ok(overview(db, query_days(req))).
+  end).
+
+  api.get(r, "/api/v1/metrics/funnel", "Distinct users per funnel step (--steps=a,b,c)", "analytics:read", function(req as Request) as Map[Any, Any]
+    let raw as Text be Web.query_get(req, "steps", "visit,signup,activate").
+    let steps as List[Any] be [].
+    for s in Strings.split(raw, ",") do
+      let step as Text be Strings.trim(Conversion.expect_text(s)).
+      if step != "" then
+        Collections.push(steps, step).
+      end
+    end
+    if len(steps) == 0 then
+      return API.bad_request("provide at least one step via ?steps=a,b,c").
+    end
+    return API.ok(funnel(db, steps, query_days(req))).
+  end).
+
+  api.get(r, "/api/v1/events/export.csv", "Every stored event as CSV", "analytics:read", function(req as Request) as Map[Any, Any]
+    let resp as Map[Any, Any] be Web.response(200, csv_export(db)).
+    return Web.add_header(resp, "content-type", "text/csv; charset=utf-8").
+  end).
+
+  # ---- dashboard -------------------------------------------------------
+  sessionauth.install(r.app, "/",
+    function(email as Text, secret_text as Text) as Map[Any, Any]
+      return authenticate(db, email, secret_text).
+    end,
+    function(roles as List[Any]) as List[Any]
+      return scopes_for(roles).
+    end).
+
+  Web.get(r.app, "/", function(req as Request) as Map[Any, Any]
+    sessionauth.require(req, "analytics:read").
+    let days as Int be 7.
+    let data as Map[Any, Any] be overview(db, days).
+    let chart as Text be bar_chart(values.list_of(data, "by_day"), 640, 160).
+    let cards as Text be "<div class=\"grid\">" + html.card("Events", to_text(values.int_of(data, "events", 0)), "last " + to_text(days) + " days") + html.card("Unique users", to_text(values.int_of(data, "unique_users", 0)), "distinct user ids") + html.card("Event types", to_text(len(values.list_of(data, "by_name"))), "distinct names") + "</div>".
+    let funnel_data as Map[Any, Any] be funnel(db, ["visit", "signup", "activate"], days).
+    let funnel_rows as List[Any] be [].
+    for row in values.list_of(funnel_data, "steps") do
+      let step as Map[Any, Any] be Conversion.expect_map(row).
+      Collections.push(funnel_rows, [values.text_of(step, "step", ""), to_text(values.int_of(step, "users", 0)), to_text(values.num_of(step, "conversion_from_previous", 0.0)) + "%"]).
+    end
+    let content as Text be html.h1("Dashboard", "aggregated from raw events, no cache") + cards + "<h2>Events per day</h2>" + chart + "<h2>Most frequent events</h2>" + html.table(["Event", "Count"], table_rows(values.list_of(data, "by_name"), "event")) + "<h2>Funnel</h2>" + html.table(["Step", "Users", "Conversion"], funnel_rows).
+    return render(db, req, "Dashboard", content).
+  end).
+
+  api.install_docs(r).
+  return r.app.
+end
+
+function seed_events(db as Db) as Bool
+  if orm.count(db, "events") > 0 then
+    return false.
+  end
+  let names as List[Any] be ["visit", "signup", "activate", "invite", "upgrade"].
+  let users as List[Any] be ["u-ada", "u-grace", "u-alan", "u-katherine", "u-edsger"].
+  for day_offset from 0 to 6 do
+    let day_ms as Int be values.now_ms() - day_offset * 86400000.
+    for u in users do
+      let user as Text be Conversion.expect_text(u).
+      record_event_at(db, "visit", user, day_ms).
+      if day_offset < 4 then
+        record_event_at(db, "signup", user, day_ms).
+      end
+      if day_offset < 2 then
+        record_event_at(db, "activate", user, day_ms).
+      end
+    end
+  end
+  record_event_at(db, "invite", "u-ada", values.now_ms()).
+  record_event_at(db, "upgrade", "u-grace", values.now_ms()).
+  return true.
+end
+
+function seed(db as Db) as Bool
+  let users as Bool be seed_users(db).
+  let events as Bool be seed_events(db).
+  return users or events.
+end

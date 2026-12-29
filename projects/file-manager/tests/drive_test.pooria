@@ -1,0 +1,139 @@
+# File manager tests: upload rules, quota, ownership, sharing, deletion,
+# download headers and the audit trail.
+
+use Strings.
+use Conversion.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be app.open_store(dir + "/drive.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, false).
+
+function cookie_for(email as Text) as Text
+  return http.login_form(web, email, "PooriaDemo2026").
+end
+
+function upload(cookie as Text, name as Text, content as Text, visibility as Text) as Map[Any, Any]
+  let token as Text be http.csrf_token(web, "/", cookie).
+  return http.submit(web, "/upload", {"_csrf": token, "name": name, "content": content, "public": visibility}, cookie).
+end
+
+let s be testkit.suite("file-manager").
+
+testkit.test(s, "the file list requires a session", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 302, "redirect").
+end).
+
+testkit.test(s, "a member sees their own files plus public ones", function() as Void
+  let cookie as Text be cookie_for("member@example.com").
+  let page as Map[Any, Any] be http.browser_get(web, "/", cookie).
+  testkit.equal_int(http.status(page), 200, "status").
+  testkit.contains(http.body(page), "readme.md", "public file from another account").
+  testkit.falsity(Strings.contains(http.body(page), "todo.txt"), "private file of another account hidden").
+end).
+
+testkit.test(s, "an upload is stored with a size, mime type and audit entry", function() as Void
+  let cookie as Text be cookie_for("member@example.com").
+  let resp be upload(cookie, "notes.md", "# Notes\n\nSome content.", "false").
+  testkit.equal_int(http.status(resp), 302, "redirect to the file").
+  let file as Map[Any, Any] be orm.find_by(db, "files", "name", "notes.md").
+  testkit.equal_int(values.int_of(file, "size", 0), Strings.length("# Notes\n\nSome content."), "size recorded").
+  testkit.contains(values.text_of(file, "mime", ""), "markdown", "mime from the extension").
+  let audit_rows as List[Any] be orm.all(db, "audit").
+  testkit.truth(len(audit_rows) >= 3, "uploads are audited").
+end).
+
+testkit.test(s, "unsafe names are refused", function() as Void
+  let cookie as Text be cookie_for("member@example.com").
+  let traversal be upload(cookie, "../escape.txt", "nope", "false").
+  testkit.equal_int(http.status(traversal), 200, "rejected page").
+  testkit.contains(http.body(traversal), "invalid file name", "explains the rule").
+  let slashed be upload(cookie, "sub/dir.txt", "nope", "false").
+  testkit.contains(http.body(slashed), "invalid file name", "slashes refused").
+  testkit.equal_int(len(orm.find_by(db, "files", "name", "../escape.txt")), 0, "nothing stored").
+end).
+
+testkit.test(s, "the quota stops an oversized upload", function() as Void
+  let cookie as Text be cookie_for("member@example.com").
+  let big as Text be Strings.repeat("x", 25000).
+  let first as Map[Any, Any] be upload(cookie, "big1.txt", big, "false").
+  testkit.equal_int(http.status(first), 302, "first upload fits").
+  let second as Map[Any, Any] be upload(cookie, "big2.txt", big, "false").
+  testkit.equal_int(http.status(second), 302, "second upload fits").
+  let third as Map[Any, Any] be upload(cookie, "big3.txt", big, "false").
+  testkit.equal_int(http.status(third), 200, "third upload refused").
+  testkit.contains(http.body(third), "quota exceeded", "quota message").
+  let member as Map[Any, Any] be orm.find_by(db, "users", "email", "member@example.com").
+  testkit.truth(app.used_bytes(db, values.text_of(member, "id", "")) <= 65536, "usage stays under the cap").
+end).
+
+testkit.test(s, "a private file is not readable by another account", function() as Void
+  let member as Text be cookie_for("member@example.com").
+  upload(member, "private.txt", "only for me", "false").
+  let file as Map[Any, Any] be orm.find_by(db, "files", "name", "private.txt").
+  let id as Text be values.text_of(file, "id", "").
+  let other as Text be cookie_for("other@example.com").
+  let denied as Map[Any, Any] be http.browser_get(web, "/f/" + id, other).
+  testkit.equal_int(http.status(denied), 403, "forbidden").
+  let mine as Map[Any, Any] be http.browser_get(web, "/f/" + id, member).
+  testkit.equal_int(http.status(mine), 200, "owner reads it").
+  testkit.equal_text(http.body(mine), "only for me", "content served").
+end).
+
+testkit.test(s, "sharing makes a private file readable by everyone signed in", function() as Void
+  let member as Text be cookie_for("member@example.com").
+  let file as Map[Any, Any] be orm.find_by(db, "files", "name", "private.txt").
+  let id as Text be values.text_of(file, "id", "").
+  let token as Text be http.csrf_token(web, "/", member).
+  let shared as Map[Any, Any] be http.submit(web, "/f/" + id + "/share", {"_csrf": token}, member).
+  testkit.equal_int(http.status(shared), 302, "shared").
+  let other as Text be cookie_for("other@example.com").
+  let readable as Map[Any, Any] be http.browser_get(web, "/f/" + id, other).
+  testkit.equal_int(http.status(readable), 200, "now readable").
+  testkit.equal_bool(values.bool_of(orm.get(db, "files", id), "public", false), true, "flag persisted").
+end).
+
+testkit.test(s, "downloads carry a content type and disposition", function() as Void
+  let cookie as Text be cookie_for("admin@example.com").
+  let readme as Map[Any, Any] be orm.find_by(db, "files", "name", "readme.md").
+  let resp as Map[Any, Any] be http.browser_get(web, "/f/" + values.text_of(readme, "id", ""), cookie).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.header(resp, "content-type"), "markdown", "markdown content type").
+  testkit.contains(http.header(resp, "content-disposition"), "readme.md", "filename in the disposition").
+end).
+
+testkit.test(s, "only the owner or an admin can delete", function() as Void
+  let member as Text be cookie_for("member@example.com").
+  let file as Map[Any, Any] be orm.find_by(db, "files", "name", "notes.md").
+  let id as Text be values.text_of(file, "id", "").
+  let other as Text be cookie_for("other@example.com").
+  let other_token as Text be http.csrf_token(web, "/", other).
+  let denied as Map[Any, Any] be http.submit(web, "/f/" + id + "/delete", {"_csrf": other_token}, other).
+  testkit.equal_int(http.status(denied), 403, "stranger cannot delete").
+  let admin as Text be cookie_for("admin@example.com").
+  let admin_token as Text be http.csrf_token(web, "/", admin).
+  let done as Map[Any, Any] be http.submit(web, "/f/" + id + "/delete", {"_csrf": admin_token}, admin).
+  testkit.equal_int(http.status(done), 302, "admin deleted it").
+  testkit.equal_int(len(orm.get(db, "files", id)), 0, "file gone").
+end).
+
+testkit.test(s, "the activity page lists the caller's events only", function() as Void
+  let member as Text be cookie_for("member@example.com").
+  let page as Map[Any, Any] be http.browser_get(web, "/audit", member).
+  testkit.equal_int(http.status(page), 200, "status").
+  testkit.contains(http.body(page), "upload", "uploads listed").
+  testkit.contains(http.body(page), "download", "downloads listed").
+end).
+
+testkit.finish(s).
+app.close_store(db).
+Files.remove_all(dir).
