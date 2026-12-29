@@ -1,0 +1,127 @@
+# Database console tests: authentication, browsing, JSON editing, delete,
+# integrity check and backup/restore round trip.
+
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use Files.
+use DB.
+use "../../../frameworks/testing/testkit".
+use "../../../frameworks/testing/http".
+use "../../../frameworks/orm/orm".
+use "../../../frameworks/core/values".
+use "../src/app".
+
+let dir be Files.temp_dir().
+let db be app.open_store(dir + "/console.db").
+app.migrate(db).
+app.seed(db).
+let web be app.build(db, false).
+
+function op_cookie() as Text
+  return http.login_form(web, "operator@example.com", "PooriaDemo2026").
+end
+
+function token_for(cookie as Text, path as Text) as Text
+  return http.csrf_token(web, path, cookie).
+end
+
+let s be testkit.suite("database-manager").
+
+testkit.test(s, "the console requires a session", function() as Void
+  let resp be http.get(web, "/").
+  testkit.equal_int(http.status(resp), 302, "redirect").
+  testkit.contains(http.header(resp, "location"), "/login", "to the login page").
+end).
+
+testkit.test(s, "collections are listed with their document counts", function() as Void
+  let cookie as Text be op_cookie().
+  let resp be http.browser_get(web, "/", cookie).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "customers", "customers listed").
+  testkit.contains(http.body(resp), "invoices", "invoices listed").
+end).
+
+testkit.test(s, "a collection page lists documents and supports search", function() as Void
+  let cookie as Text be op_cookie().
+  let page as Map[Any, Any] be http.browser_get(web, "/c/customers", cookie).
+  testkit.equal_int(http.status(page), 200, "status").
+  testkit.contains(http.body(page), "Ada Lovelace", "seeded customer").
+  let filtered as Map[Any, Any] be http.browser_get(web, "/c/customers?q=grace", cookie).
+  testkit.contains(http.body(filtered), "Grace Hopper", "search hit").
+  testkit.falsity(Strings.contains(http.body(filtered), "Ada Lovelace"), "search excludes others").
+end).
+
+testkit.test(s, "an unknown collection is a 404", function() as Void
+  let cookie as Text be op_cookie().
+  let resp be http.browser_get(web, "/c/passwords", cookie).
+  testkit.equal_int(http.status(resp), 404, "404").
+end).
+
+testkit.test(s, "a document can be inserted from JSON", function() as Void
+  let cookie as Text be op_cookie().
+  let token as Text be token_for(cookie, "/c/customers").
+  let resp be http.submit(web, "/c/customers", {"_csrf": token, "json": "{\"name\": \"Katherine Johnson\", \"plan\": \"pro\"}"}, cookie).
+  testkit.equal_int(http.status(resp), 302, "redirect after insert").
+  testkit.equal_int(orm.count(db, "customers"), 3, "three customers").
+  let found as Map[Any, Any] be orm.find_by(db, "customers", "name", "Katherine Johnson").
+  testkit.equal_text(values.text_of(found, "plan", ""), "pro", "fields preserved").
+end).
+
+testkit.test(s, "malformed JSON is rejected without touching the store", function() as Void
+  let cookie as Text be op_cookie().
+  let token as Text be token_for(cookie, "/c/customers").
+  let before as Int be orm.count(db, "customers").
+  let resp be http.submit(web, "/c/customers", {"_csrf": token, "json": "{not json"}, cookie).
+  testkit.equal_int(http.status(resp), 200, "error page").
+  testkit.contains(http.body(resp), "Insert failed", "explains the failure").
+  testkit.equal_int(orm.count(db, "customers"), before, "store unchanged").
+end).
+
+testkit.test(s, "a document can be edited and deleted", function() as Void
+  let cookie as Text be op_cookie().
+  let target as Map[Any, Any] be orm.find_by(db, "notes", "title", "Page format v1").
+  let id as Text be values.text_of(target, "id", "").
+  let token as Text be token_for(cookie, "/c/notes/" + id).
+  let edited as Map[Any, Any] be http.submit(web, "/c/notes/" + id, {"_csrf": token, "json": "{\"title\": \"Page format v1\", \"body\": \"edited body\"}"}, cookie).
+  testkit.equal_int(http.status(edited), 302, "edit redirects").
+  testkit.equal_text(values.text_of(orm.get(db, "notes", id), "body", ""), "edited body", "body updated").
+  let removed as Map[Any, Any] be http.submit(web, "/c/notes/" + id + "/delete", {"_csrf": token}, cookie).
+  testkit.equal_int(http.status(removed), 302, "delete redirects").
+  testkit.equal_int(len(orm.get(db, "notes", id)), 0, "document gone").
+end).
+
+testkit.test(s, "the integrity check reports verified pages", function() as Void
+  let cookie as Text be op_cookie().
+  let resp be http.browser_get(web, "/integrity", cookie).
+  testkit.equal_int(http.status(resp), 200, "status").
+  testkit.contains(http.body(resp), "every page verified", "verdict").
+end).
+
+testkit.test(s, "export then import restores the same document count", function() as Void
+  let cookie as Text be op_cookie().
+  let exported as Map[Any, Any] be http.browser_get(web, "/export.json", cookie).
+  testkit.equal_int(http.status(exported), 200, "export status").
+  let payload as Map[Any, Any] be Conversion.expect_map(JSON.parse(http.body(exported))).
+  testkit.equal_int(len(values.list_of(payload, "invoices")), 2, "invoices exported").
+  # delete one invoice, then restore the backup
+  let invoice as Map[Any, Any] be Conversion.expect_map(values.list_of(payload, "invoices")[0]).
+  orm.remove(db, "invoices", values.text_of(invoice, "id", "")).
+  testkit.equal_int(orm.count(db, "invoices"), 1, "invoice removed").
+  let token as Text be token_for(cookie, "/export").
+  let restored as Map[Any, Any] be http.submit(web, "/import", {"_csrf": token, "json": http.body(exported)}, cookie).
+  testkit.equal_int(http.status(restored), 200, "restore page").
+  testkit.contains(http.body(restored), "Restore complete", "restore reported").
+  testkit.equal_int(orm.count(db, "invoices"), 2, "invoices back").
+end).
+
+testkit.test(s, "the backup download is valid JSON for every collection", function() as Void
+  let cookie as Text be op_cookie().
+  let body as Text be http.body(http.browser_get(web, "/export.json", cookie)).
+  testkit.equal_bool(JSON.valid(body), true, "parses as JSON").
+end).
+
+testkit.finish(s).
+app.close_store(db).
+Files.remove_all(dir).

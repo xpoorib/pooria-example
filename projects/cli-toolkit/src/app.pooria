@@ -1,0 +1,351 @@
+# Developer toolkit: one binary, many small utilities. Every command is a
+# thin wrapper over a framework module, which is the point - it shows the
+# standard library doing real work rather than a demo of print statements.
+#
+#   TASK-like invocation:
+#   TOOL_ARGS="hash 'hello world'" por run projects/cli-toolkit/src/main.pooria
+#   TOOL_ARGS="b64 encode 'binary data'" por run ...
+#
+# Commands: hash, hmac, b64, hex, uuid, token, password, json, csv2json,
+# wc, seq, date, and help.
+
+use JSON.
+use Strings.
+use Encoding.
+use Conversion.
+use Collections.
+use "../../../frameworks/cli/cli".
+use "../../../frameworks/auth/sha256".
+use "../../../frameworks/auth/hmac".
+use "../../../frameworks/auth/password".
+use "../../../frameworks/core/random".
+use "../../../frameworks/core/values".
+
+
+
+
+
+
+# Byte list of a Text value. ASCII only; documented limitation.
+
+
+
+
+# Generate a password with one character from each class, then fill the rest
+# at random: readable, and it satisfies the framework's own password policy.
+
+
+
+# Two-column CSV in, JSON array of objects out. Quotes are not interpreted:
+# this is the simple case (no embedded commas), documented in the README.
+
+
+
+# Add days to an ISO date and return the new date (YYYY-MM-DD).
+
+# ---- commands -------------------------------------------------------------
+
+function text_of_bytes(bytes as List[Any]) as Text
+  let out as Text be "".
+  for b in bytes do
+    set out to out + Strings.chr(Conversion.expect_int(b)).
+  end
+  return out.
+end
+
+function sha256_of(text as Text) as Text
+  return sha256.hex_text(text).
+end
+
+function hmac_of(key as Text, text as Text) as Text
+  return hmac.hmac_hex(key, text).
+end
+
+function b64_decode(text as Text) as Text
+  return text_of_bytes(Encoding.base64_decode(text)).
+end
+
+function text_of_list(text as Text) as List[Any]
+  let out as List[Any] be [].
+  for ch in text do
+    Collections.push(out, Strings.ord(Conversion.expect_text(ch))).
+  end
+  return out.
+end
+
+function hex_of(text as Text) as Text
+  return Encoding.hex_encode(text_of_list(text)).
+end
+
+function uuid4() as Text
+  return random.uuid().
+end
+
+function token_hex(bytes as Int) as Text
+  return random.hex(bytes).
+end
+
+function strong_password(length as Int) as Text
+  let lower as Text be "abcdefghijkmnopqrstuvwxyz".
+  let upper as Text be "ABCDEFGHJKLMNPQRSTUVWXYZ".
+  let digits as Text be "23456789".
+  let symbols as Text be "!@#%&*+-=".
+  let pools as List[Any] be [lower, upper, digits, symbols].
+  let out as Text be "".
+  for pool in pools do
+    let alphabet as Text be Conversion.expect_text(pool).
+    set out to out + Strings.slice(alphabet, random.int_below(Strings.length(alphabet)), random.int_below(Strings.length(alphabet)) + 1).
+  end
+  let all as Text be lower + upper + digits + symbols.
+  while Strings.length(out) < length do
+    let at as Int be random.int_below(Strings.length(all)).
+    set out to out + Strings.slice(all, at, at + 1).
+  end
+  return Strings.slice(out, 0, length).
+end
+
+function pretty_json(source as Text) as Text
+  return JSON.stringify_pretty(JSON.parse(source)).
+end
+
+function minify_json(source as Text) as Text
+  return JSON.stringify(JSON.parse(source)).
+end
+
+function csv_to_json(source as Text) as Text
+  let lines as List[Any] be Strings.split(source, "\n").
+  let rows as List[Any] be [].
+  for l in lines do
+    let line as Text be Strings.trim(Conversion.expect_text(l)).
+    if line != "" then
+      Collections.push(rows, Strings.split(line, ",")).
+    end
+  end
+  if len(rows) == 0 then
+    return "[]".
+  end
+  let headers as List[Any] be Conversion.expect_list(rows[0]).
+  let out as List[Any] be [].
+  let i be 1.
+  while i < len(rows) do
+    let cells as List[Any] be Conversion.expect_list(rows[i]).
+    let doc as Map[Any, Any] be {}.
+    let j be 0.
+    while j < len(headers) do
+      let value as Text be "".
+      if j < len(cells) then
+        set value to Strings.trim(Conversion.expect_text(cells[j])).
+      end
+      set doc[Strings.trim(Conversion.expect_text(headers[j]))] to value.
+      set j to j + 1.
+    end
+    Collections.push(out, doc).
+    set i to i + 1.
+  end
+  return JSON.stringify(out).
+end
+
+function word_counts(text as Text) as Map[Any, Any]
+  let lines as Int be 0.
+  let words as Int be 0.
+  let chars as Int be Strings.length(text).
+  for l in Strings.split(text, "\n") do
+    set lines to lines + 1.
+    set words to words + len(values.words(Conversion.expect_text(l))).
+  end
+  return {"lines": lines, "words": words, "chars": chars}.
+end
+
+function sequence_text(from_value as Int, to_value as Int, step as Int) as Text
+  let out as List[Any] be [].
+  let i be from_value.
+  if step > 0 then
+    while i <= to_value do
+      Collections.push(out, to_text(i)).
+      set i to i + step.
+    end
+  else
+    while i >= to_value do
+      Collections.push(out, to_text(i)).
+      set i to i + step.
+    end
+  end
+  return Strings.join(out, " ").
+end
+
+function date_add(iso as Text, days as Int) as Text
+  let base as Int be values.parse_iso(iso + "T00:00:00Z", 0).
+  if base == 0 then
+    raise "date must be YYYY-MM-DD".
+  end
+  let shifted as Int be base + days * 86400000.
+  return values.day_key(shifted).
+end
+
+function cmd_hash(args as CliArgs) as Int
+  let text as Text be cli.positional(args, 0, "").
+  if text == "" then
+    print("usage: hash <text>").
+    return 2.
+  end
+  print(sha256_of(text)).
+  return 0.
+end
+
+function cmd_hmac(args as CliArgs) as Int
+  let key as Text be cli.flag_text(args, "key", "").
+  let text as Text be cli.positional(args, 0, "").
+  if key == "" or text == "" then
+    print("usage: hmac <text> --key SECRET").
+    return 2.
+  end
+  print(hmac_of(key, text)).
+  return 0.
+end
+
+function cmd_hex(args as CliArgs) as Int
+  let value as Text be cli.positional(args, 0, "").
+  if value == "" then
+    print("usage: hex <text>").
+    return 2.
+  end
+  print(hex_of(value)).
+  return 0.
+end
+
+function cmd_uuid(args as CliArgs) as Int
+  print(uuid4()).
+  return 0.
+end
+
+function cmd_token(args as CliArgs) as Int
+  print(token_hex(cli.flag_int(args, "bytes", 16))).
+  return 0.
+end
+
+function cmd_password(args as CliArgs) as Int
+  print(strong_password(cli.flag_int(args, "length", 20))).
+  return 0.
+end
+
+function cmd_json(args as CliArgs) as Int
+  let mode as Text be cli.positional(args, 0, "").
+  let source as Text be cli.positional(args, 1, "").
+  if source == "" or (mode != "pretty" and mode != "minify") then
+    print("usage: json pretty|minify '<json>'").
+    return 2.
+  end
+  let out as Text be "".
+  attempt
+    if mode == "pretty" then
+      set out to pretty_json(source).
+    else
+      set out to minify_json(source).
+    end
+  rescue e as Error
+    print("invalid JSON: " + e.message).
+    return 1.
+  end
+  print(out).
+  return 0.
+end
+
+function cmd_csv(args as CliArgs) as Int
+  let source as Text be cli.positional(args, 0, "").
+  if source == "" then
+    print("usage: csv2json 'a,b<newline>1,2'").
+    return 2.
+  end
+  print(csv_to_json(source)).
+  return 0.
+end
+
+function cmd_wc(args as CliArgs) as Int
+  let source as Text be cli.flag_text(args, "text", "").
+  if source == "" then
+    set source to cli.positional(args, 0, "").
+  end
+  if source == "" then
+    print("usage: wc <text>  (or --text TEXT)").
+    return 2.
+  end
+  let counts as Map[Any, Any] be word_counts(source).
+  print(to_text(values.int_of(counts, "lines", 0)) + " lines, " + to_text(values.int_of(counts, "words", 0)) + " words, " + to_text(values.int_of(counts, "chars", 0)) + " characters").
+  return 0.
+end
+
+function cmd_seq(args as CliArgs) as Int
+  let from_value as Int be cli.flag_int(args, "from", 1).
+  let to_value as Int be cli.flag_int(args, "to", 10).
+  let step as Int be cli.flag_int(args, "step", 1).
+  if step == 0 then
+    print("step must not be zero").
+    return 2.
+  end
+  print(sequence_text(from_value, to_value, step)).
+  return 0.
+end
+
+function cmd_date(args as CliArgs) as Int
+  let iso as Text be cli.positional(args, 0, "").
+  let days as Int be cli.flag_int(args, "add", 0).
+  if iso == "" then
+    print("usage: date 2026-01-01 [--add 30]").
+    return 2.
+  end
+  let out as Text be "".
+  attempt
+    set out to date_add(iso, days).
+  rescue e as Error
+    print(e.message).
+    return 1.
+  end
+  print(out).
+  return 0.
+end
+
+function b64_encode(text as Text) as Text
+  return Encoding.base64_encode(text_of_list(text)).
+end
+
+function cmd_b64(args as CliArgs) as Int
+  let mode as Text be cli.positional(args, 0, "").
+  let value as Text be cli.positional(args, 1, "").
+  if value == "" then
+    print("usage: b64 encode|decode <text>").
+    return 2.
+  end
+  if mode == "encode" then
+    print(b64_encode(value)).
+    return 0.
+  end
+  if mode == "decode" then
+    print(b64_decode(value)).
+    return 0.
+  end
+  print("usage: b64 encode|decode <text>").
+  return 2.
+end
+
+function build() as CliApp
+  let a as CliApp be cli.app("poortool", "1.0.0", "A multi-tool for the POORIA toolchain: hashing, encodings, ids, JSON and text utilities.").
+  cli.command(a, "hash", "SHA-256 of a text", cmd_hash).
+  cli.command(a, "hmac", "HMAC-SHA256 (--key SECRET)", cmd_hmac).
+  cli.command(a, "b64", "Base64 encode or decode", cmd_b64).
+  cli.command(a, "hex", "Hex encode a text", cmd_hex).
+  cli.command(a, "uuid", "Generate a v4 UUID", cmd_uuid).
+  cli.command(a, "token", "Random hex token (--bytes N)", cmd_token).
+  cli.command(a, "password", "Generate a strong password (--length N)", cmd_password).
+  cli.command(a, "json", "Pretty-print or minify JSON", cmd_json).
+  cli.command(a, "csv2json", "Convert two-column CSV to a JSON array", cmd_csv).
+  cli.command(a, "wc", "Count lines, words and characters", cmd_wc).
+  cli.command(a, "seq", "Print a number sequence (--from, --to, --step)", cmd_seq).
+  cli.command(a, "date", "Add days to an ISO date (--add N)", cmd_date).
+  cli.example(a, "TOOL_ARGS=\"hash 'abc'\" por run projects/cli-toolkit/src/main.pooria").
+  cli.example(a, "TOOL_ARGS=\"json pretty '{\\\"a\\\":1}'\" por run projects/cli-toolkit/src/main.pooria").
+  return a.
+end
+
+function run_line(line as Text) as Int
+  return cli.run(build(), cli.words(line)).
+end

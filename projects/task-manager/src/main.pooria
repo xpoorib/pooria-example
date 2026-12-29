@@ -1,0 +1,27 @@
+# Entry point for the task manager.
+#
+#   TASK_ARGS="seed" por run projects/task-manager/src/main.pooria
+#   TASK_ARGS="list --open" por run projects/task-manager/src/main.pooria
+#   por run projects/task-manager/src/main.pooria     # interactive prompt
+
+use Strings.
+use IO.
+use "../../../frameworks/cli/cli".
+use "../../../frameworks/stack/bootstrap".
+use "app".
+
+let cfg be bootstrap.config({
+  "name": "POORIA tasks",
+  "port": 0,
+  "db_path": "./data/task-manager.db"
+}).
+let db be app.open_store(cfg.db_path).
+let applied be app.migrate(db).
+if len(applied) > 0 then
+  print("[schema] applied migrations: " + Strings.join(applied, ", ")).
+end
+let code as Int be cli.dispatch(app.build(db), "TASK_ARGS", "task>").
+app.close_store(db).
+if code != 0 then
+  IO.die("exited with status " + to_text(code)).
+end

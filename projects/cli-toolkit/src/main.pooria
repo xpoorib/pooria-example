@@ -1,0 +1,14 @@
+# Entry point for the developer toolkit.
+#
+#   TOOL_ARGS="hash 'hello world'" por run projects/cli-toolkit/src/main.pooria
+#   TOOL_ARGS="json pretty '{\"a\":1}'" por run projects/cli-toolkit/src/main.pooria
+#   por run projects/cli-toolkit/src/main.pooria    # interactive prompt
+
+use IO.
+use "../../../frameworks/cli/cli".
+use "app".
+
+let code as Int be cli.dispatch(app.build(), "TOOL_ARGS", "poortool>").
+if code != 0 then
+  IO.die("exited with status " + to_text(code)).
+end

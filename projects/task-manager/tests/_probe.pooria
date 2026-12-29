@@ -1,0 +1,12 @@
+use Files.
+use DB.
+use "../../../frameworks/orm/orm".
+use "../src/app".
+let dir be Files.temp_dir().
+let db be DB.open(dir + "/t.db").
+app.migrate(db).
+print("seed -> " + to_text(app.run_line(db, "seed"))).
+print("count: " + to_text(orm.count(db, "tasks"))).
+print("all: " + to_text(len(orm.all(db, "tasks")))).
+print("all_tasks: " + to_text(len(app.all_tasks(db)))).
+print("list -> " + to_text(app.run_line(db, "list"))).

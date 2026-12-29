@@ -1,0 +1,7 @@
+{
+  "name": "task-manager",
+  "version": "1.0.0",
+  "description": "POORIA tasks (CLI)",
+  "main": "src/main.pooria",
+  "pooria": ">=0.1.0"
+}
