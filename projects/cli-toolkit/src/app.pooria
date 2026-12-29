@@ -94,7 +94,8 @@ function strong_password(length as Int) as Text
   let out as Text be "".
   for pool in pools do
     let alphabet as Text be Conversion.expect_text(pool).
-    set out to out + Strings.slice(alphabet, random.int_below(Strings.length(alphabet)), random.int_below(Strings.length(alphabet)) + 1).
+    let at as Int be random.int_below(Strings.length(alphabet)).
+    set out to out + Strings.slice(alphabet, at, at + 1).
   end
   let all as Text be lower + upper + digits + symbols.
   while Strings.length(out) < length do

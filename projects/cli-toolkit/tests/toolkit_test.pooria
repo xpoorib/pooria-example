@@ -43,9 +43,52 @@ testkit.test(s, "uuids are unique and shaped like v4", function() as Void
 end).
 
 testkit.test(s, "generated passwords satisfy the framework policy", function() as Void
-  let secret as Text be app.strong_password(24).
-  testkit.equal_int(Strings.length(secret), 24, "requested length").
-  testkit.equal_int(len(validate.password_errors(secret)), 0, "policy says it is fine").
+  # Generation is random, so a single sample can pass by luck: this checks
+  # every class over many draws, which is what caught a slice bug where the
+  # start and end indices were drawn independently.
+  let failures as Int be 0.
+  for i from 1 to 50 do
+    let secret as Text be app.strong_password(24).
+    let problems as List[Any] be validate.password_errors(secret).
+    if Strings.length(secret) != 24 then
+      set failures to failures + 1.
+    end
+    if len(problems) > 0 then
+      set failures to failures + 1.
+    end
+    let has_digit be false.
+    let has_lower be false.
+    let has_upper be false.
+    let has_symbol be false.
+    for ch in secret do
+      let c as Text be Conversion.expect_text(ch).
+      if c >= "0" and c <= "9" then
+        set has_digit to true.
+      end
+      if c >= "a" and c <= "z" then
+        set has_lower to true.
+      end
+      if c >= "A" and c <= "Z" then
+        set has_upper to true.
+      end
+      if Strings.contains("!@#%&*+-=", c) then
+        set has_symbol to true.
+      end
+    end
+    if not has_digit then
+      set failures to failures + 1.
+    end
+    if not has_lower then
+      set failures to failures + 1.
+    end
+    if not has_upper then
+      set failures to failures + 1.
+    end
+    if not has_symbol then
+      set failures to failures + 1.
+    end
+  end
+  testkit.equal_int(failures, 0, "50 generated passwords hit every class").
 end).
 
 testkit.test(s, "json pretty and minify round-trip", function() as Void
