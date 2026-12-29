@@ -1,0 +1,422 @@
+# Small, dependency-free helpers used by every project in this repository:
+# safe accessors for JSON-shaped maps, UTC timestamp formatting/parsing,
+# slugs, grouping and text utilities.
+#
+# Why these exist: JSON.parse returns `Any`, and POORIA never flows `Any`
+# into a concrete type implicitly, so every dynamic read needs an explicit
+# conversion. Doing that inline in twelve projects would bury the domain
+# logic in noise, so it lives here once, with fallbacks instead of faults.
+
+use JSON.
+use Conversion.
+use Collections.
+use Strings.
+use Time.
+use Math.
+
+# ---- typed reads ---------------------------------------------------------
+
+function has(m as Map[Any, Any], key as Text) as Bool
+  if not Collections.has(m, key) then
+    return false.
+  end
+  return m[key] != nil.
+end
+
+function text_of(m as Map[Any, Any], key as Text, fallback as Text) as Text
+  if not has(m, key) then
+    return fallback.
+  end
+  let v as Any be m[key].
+  if type_of(v) == "Text" then
+    return Conversion.expect_text(v).
+  end
+  if type_of(v) == "Int" or type_of(v) == "Num" or type_of(v) == "Bool" then
+    return to_text(v).
+  end
+  return fallback.
+end
+
+function int_of(m as Map[Any, Any], key as Text, fallback as Int) as Int
+  if not has(m, key) then
+    return fallback.
+  end
+  let v as Any be m[key].
+  if type_of(v) == "Int" then
+    return Conversion.expect_int(v).
+  end
+  if type_of(v) == "Num" then
+    return Math.floor(Conversion.expect_num(v)).
+  end
+  if type_of(v) == "Text" then
+    let out be fallback.
+    attempt
+      set out to to_int(Conversion.expect_text(v)).
+    rescue e as Error
+      return fallback.
+    end
+    return out.
+  end
+  return fallback.
+end
+
+function num_of(m as Map[Any, Any], key as Text, fallback as Num) as Num
+  if not has(m, key) then
+    return fallback.
+  end
+  let v as Any be m[key].
+  if type_of(v) == "Int" then
+    return Conversion.expect_num(v).
+  end
+  if type_of(v) == "Num" then
+    return Conversion.expect_num(v).
+  end
+  if type_of(v) == "Text" then
+    let out be fallback.
+    attempt
+      set out to to_num(Conversion.expect_text(v)).
+    rescue e as Error
+      return fallback.
+    end
+    return out.
+  end
+  return fallback.
+end
+
+function bool_of(m as Map[Any, Any], key as Text, fallback as Bool) as Bool
+  if not has(m, key) then
+    return fallback.
+  end
+  let v as Any be m[key].
+  if type_of(v) == "Bool" then
+    return Conversion.expect_bool(v).
+  end
+  if type_of(v) == "Text" then
+    let t as Text be Strings.lower(Conversion.expect_text(v)).
+    return t == "true" or t == "1" or t == "yes".
+  end
+  return fallback.
+end
+
+function list_of(m as Map[Any, Any], key as Text) as List[Any]
+  if not has(m, key) then
+    return [].
+  end
+  let v as Any be m[key].
+  if type_of(v) == "List" then
+    return Conversion.expect_list(v).
+  end
+  return [].
+end
+
+function map_of(m as Map[Any, Any], key as Text) as Map[Any, Any]
+  if not has(m, key) then
+    return {}.
+  end
+  let v as Any be m[key].
+  if type_of(v) == "Map" then
+    return Conversion.expect_map(v).
+  end
+  return {}.
+end
+
+# Copy the entries of `src` into `dst` (dst wins nothing: src overwrites).
+function merge(dst as Map[Any, Any], src as Map[Any, Any]) as Map[Any, Any]
+  for k in Collections.keys(src) do
+    set dst[Conversion.expect_text(k)] to src[k].
+  end
+  return dst.
+end
+
+# A shallow copy of a JSON-shaped map.
+function copy(m as Map[Any, Any]) as Map[Any, Any]
+  let out as Map[Any, Any] be {}.
+  for k in Collections.keys(m) do
+    set out[Conversion.expect_text(k)] to m[k].
+  end
+  return out.
+end
+
+# ---- time ----------------------------------------------------------------
+
+function now_ms() as Int
+  return Time.now().
+end
+
+function floor_div(a as Int, b as Int) as Int
+  let q be a / b.
+  if q * b > a then
+    set q to q - 1.
+  end
+  return q.
+end
+
+function floor_mod(a as Int, b as Int) as Int
+  return a - floor_div(a, b) * b.
+end
+
+function pad2(n as Int) as Text
+  if n < 10 then
+    return "0" + to_text(n).
+  end
+  return to_text(n).
+end
+
+# Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+function civil_from_days(days as Int) as List[Any]
+  let z be days + 719468.
+  let era be floor_div(z, 146097).
+  let doe be z - era * 146097.
+  let yoe be (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365.
+  let y be yoe + era * 400.
+  let doy be doe - (365 * yoe + yoe / 4 - yoe / 100).
+  let mp be (5 * doy + 2) / 153.
+  let d be doy - (153 * mp + 2) / 5 + 1.
+  let m be mp + 3.
+  if mp >= 10 then
+    set m to mp - 9.
+    set y to y + 1.
+  end
+  return [y, m, d].
+end
+
+function days_from_civil(y as Int, m as Int, d as Int) as Int
+  let yy be y.
+  if m <= 2 then
+    set yy to y - 1.
+  end
+  let era be floor_div(yy, 400).
+  let yoe be yy - era * 400.
+  let mp be m - 3.
+  if m <= 2 then
+    set mp to m + 9.
+  end
+  let doy be (153 * mp + 2) / 5 + d - 1.
+  let doe be yoe * 365 + yoe / 4 - yoe / 100 + doy.
+  return era * 146097 + doe - 719468.
+end
+
+# "2026-12-29T14:39:34Z" for an epoch-millisecond value.
+function iso(ms as Int) as Text
+  let secs be floor_div(ms, 1000).
+  let days be floor_div(secs, 86400).
+  let rem be secs - days * 86400.
+  let d be civil_from_days(days).
+  let y as Int be Conversion.expect_int(d[0]).
+  let mo as Int be Conversion.expect_int(d[1]).
+  let da as Int be Conversion.expect_int(d[2]).
+  let hh as Int be rem / 3600.
+  let mm as Int be (rem % 3600) / 60.
+  let ss as Int be rem % 60.
+  return to_text(y) + "-" + pad2(mo) + "-" + pad2(da) + "T" + pad2(hh) + ":" + pad2(mm) + ":" + pad2(ss) + "Z".
+end
+
+function iso_now() as Text
+  return iso(now_ms()).
+end
+
+# "2026-12-29" (UTC) for an epoch-millisecond value.
+function day_key(ms as Int) as Text
+  let days be floor_div(ms, 86400000).
+  let d be civil_from_days(days).
+  return to_text(Conversion.expect_int(d[0])) + "-" + pad2(Conversion.expect_int(d[1])) + "-" + pad2(Conversion.expect_int(d[2])).
+end
+
+# Epoch milliseconds for "YYYY-MM-DD" or a full ISO timestamp. Missing or
+# malformed input returns `fallback` instead of raising: these values come
+# from query strings and JSON bodies.
+function parse_iso(text as Text, fallback as Int) as Int
+  let t as Text be Strings.trim(text).
+  if Strings.length(t) < 10 then
+    return fallback.
+  end
+  let y as Int be 0.
+  let mo as Int be 0.
+  let d as Int be 0.
+  attempt
+    set y to to_int(Strings.slice(t, 0, 4)).
+    set mo to to_int(Strings.slice(t, 5, 7)).
+    set d to to_int(Strings.slice(t, 8, 10)).
+  rescue e as Error
+    return fallback.
+  end
+  if mo < 1 or mo > 12 or d < 1 or d > 31 then
+    return fallback.
+  end
+  let ms be days_from_civil(y, mo, d) * 86400000.
+  if Strings.length(t) >= 19 then
+    let hh be 0.
+    let mm be 0.
+    let ss be 0.
+    attempt
+      set hh to to_int(Strings.slice(t, 11, 13)).
+      set mm to to_int(Strings.slice(t, 14, 16)).
+      set ss to to_int(Strings.slice(t, 17, 19)).
+    rescue e as Error
+      return ms.
+    end
+    set ms to ms + hh * 3600000 + mm * 60000 + ss * 1000.
+  end
+  return ms.
+end
+
+# Milliseconds between two ISO timestamps (b - a), 0 when unparseable.
+function iso_diff(a as Text, b as Text) as Int
+  return parse_iso(b, 0) - parse_iso(a, 0).
+end
+
+# ---- text ----------------------------------------------------------------
+
+function slugify(text as Text) as Text
+  let s be Strings.lower(Strings.trim(text)).
+  let out as Text be "".
+  let last_dash be false.
+  for ch in s do
+    let c as Text be ch.
+    if c >= "a" and c <= "z" then
+      set out to out + c.
+      set last_dash to false.
+    else if c >= "0" and c <= "9" then
+      set out to out + c.
+      set last_dash to false.
+    else if not last_dash and Strings.length(out) > 0 then
+      set out to out + "-".
+      set last_dash to true.
+    end
+  end
+  while Strings.ends_with(out, "-") do
+    set out to Strings.slice(out, 0, Strings.length(out) - 1).
+  end
+  if out == "" then
+    return "untitled".
+  end
+  return out.
+end
+
+function truncate(text as Text, limit as Int) as Text
+  if Strings.length(text) <= limit then
+    return text.
+  end
+  if limit <= 3 then
+    return Strings.slice(text, 0, limit).
+  end
+  return Strings.slice(text, 0, limit - 3) + "...".
+end
+
+# Words of a text, lowercased, split on anything that is not a letter or
+# digit (used by search and word counts).
+function words(text as Text) as List[Any]
+  let out as List[Any] be [].
+  let cur as Text be "".
+  for ch in Strings.lower(text) do
+    let c as Text be ch.
+    let is_word as Bool be (c >= "a" and c <= "z") or (c >= "0" and c <= "9").
+    if is_word then
+      set cur to cur + c.
+    end
+    if not is_word then
+      if Strings.length(cur) > 0 then
+        Collections.push(out, cur).
+        set cur to "".
+      end
+    end
+  end
+  if Strings.length(cur) > 0 then
+    Collections.push(out, cur).
+  end
+  return out.
+end
+
+function unique(items as List[Any]) as List[Any]
+  let out as List[Any] be [].
+  for x in items do
+    if not Collections.contains(out, x) then
+      Collections.push(out, x).
+    end
+  end
+  return out.
+end
+
+# ---- numbers -------------------------------------------------------------
+
+function clamp_int(v as Int, low as Int, high as Int) as Int
+  if v < low then
+    return low.
+  end
+  if v > high then
+    return high.
+  end
+  return v.
+end
+
+function round2(v as Num) as Num
+  let scaled as Int be Math.floor(v * 100.0 + 0.5).
+  return Conversion.expect_num(scaled) / 100.0.
+end
+
+# Percentage of part in whole, rounded to 2 decimals; 0 when whole is 0.
+function percent(part as Int, whole as Int) as Num
+  if whole == 0 then
+    return 0.0.
+  end
+  return round2(Conversion.expect_num(part) * 100.0 / Conversion.expect_num(whole)).
+end
+
+# ---- aggregation ---------------------------------------------------------
+
+# Group a list of JSON documents by one field. Returns field value -> list.
+function group_by(docs as List[Any], field as Text) as Map[Any, Any]
+  let out as Map[Any, Any] be {}.
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let key as Text be text_of(doc, field, "").
+    if not Collections.has(out, key) then
+      set out[key] to [].
+    end
+    Collections.push(Conversion.expect_list(out[key]), doc).
+  end
+  return out.
+end
+
+# field value -> count, sorted by count descending then key ascending.
+function count_by(docs as List[Any], field as Text) as List[Any]
+  let counts as Map[Any, Any] be {}.
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let key as Text be text_of(doc, field, "").
+    if Collections.has(counts, key) then
+      set counts[key] to Conversion.expect_int(counts[key]) + 1.
+    else
+      set counts[key] to 1.
+    end
+  end
+  let rows as List[Any] be [].
+  for k in Collections.keys(counts) do
+    Collections.push(rows, [Conversion.expect_text(k), Conversion.expect_int(counts[k])]).
+  end
+  # Insertion sort: count descending, key ascending.
+  let i be 1.
+  while i < len(rows) do
+    let cur be rows[i].
+    let pos be i.
+    let scanning be true.
+    while scanning and pos > 0 do
+      let prev be rows[pos - 1].
+      let prev_count as Int be Conversion.expect_int(prev[1]).
+      let cur_count as Int be Conversion.expect_int(cur[1]).
+      let goes_before as Bool be prev_count < cur_count.
+      if prev_count == cur_count then
+        set goes_before to Conversion.expect_text(prev[0]) > Conversion.expect_text(cur[0]).
+      end
+      if goes_before then
+        set rows[pos] to prev.
+        set pos to pos - 1.
+      else
+        set scanning to false.
+      end
+    end
+    set rows[pos] to cur.
+    set i to i + 1.
+  end
+  return rows.
+end

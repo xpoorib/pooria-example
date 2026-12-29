@@ -1,0 +1,171 @@
+# Cookie-session authentication for server-rendered POORIA apps, with CSRF
+# protection for form posts.
+#
+# The session id lives in an HttpOnly, SameSite=Lax cookie; the same session
+# record carries a CSRF token that every mutating form must echo back. POST
+# bodies are verified by middleware() before a handler runs, so a project
+# cannot forget the check. Bearer-token APIs (auth/guard.pooria) do not need
+# CSRF protection because browsers do not attach Authorization headers
+# automatically - docs/security.md explains the reasoning.
+
+use Web.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+use "../auth/sessions".
+use "../auth/rbac".
+use "../core/values".
+use "html".
+
+# The live session for a request, or {} when there is none.
+
+
+
+
+
+# Redirect to the login page when there is no session, or to /forbidden when
+# the session lacks the scope. Raises faults that middleware() converts into
+# responses, so handlers stay linear.
+
+# Hidden input carrying the session's CSRF token.
+
+# Error mapping plus CSRF verification.
+#   redirect: <url>  -> 303 to that URL
+#   forbidden: <msg> -> 403 page
+#   auth: <msg>      -> 401 page
+
+
+
+# Register GET/POST /login and POST /logout.
+#   authenticate(email, password) must return a user map ({} when rejected)
+#   with at least "id" and "roles"; scopes_for(roles) maps roles to scopes.
+
+function current(req as Request) as Map[Any, Any]
+  return sessions.get(sessions.sid_from(req)).
+end
+
+function signed_in(req as Request) as Bool
+  return len(current(req)) > 0.
+end
+
+function subject(req as Request) as Text
+  return values.text_of(current(req), "subject", "").
+end
+
+function scopes(req as Request) as List[Any]
+  return values.list_of(current(req), "scopes").
+end
+
+function has_scope(req as Request, scope as Text) as Bool
+  return rbac.allows(scopes(req), scope).
+end
+
+function require(req as Request, scope as Text) as Map[Any, Any]
+  let session as Map[Any, Any] be current(req).
+  if len(session) == 0 then
+    raise "redirect: /login?next=" + req.path.
+  end
+  if scope != "" then
+    if not rbac.allows(values.list_of(session, "scopes"), scope) then
+      raise "forbidden: " + rbac.denial(scope).
+    end
+  end
+  return session.
+end
+
+function csrf_field(req as Request) as Text
+  let sid as Text be sessions.sid_from(req).
+  return "<input type=\"hidden\" name=\"_csrf\" value=\"" + html.escape(sessions.csrf(sid)) + "\">".
+end
+
+function verify_csrf(req as Request) as Void
+  if req.method != "POST" then
+    return.
+  end
+  if not Strings.starts_with(Strings.lower(values.text_of(req.headers, "content-type", "")), "application/x-www-form-urlencoded") then
+    return.
+  end
+  let sid as Text be sessions.sid_from(req).
+  if sid == "" then
+    return.
+  end
+  let form as Map[Text, Text] be Web.parse_query(req.body).
+  let supplied as Text be "".
+  if Collections.has(form, "_csrf") then
+    set supplied to form["_csrf"].
+  end
+  if supplied != sessions.csrf(sid) then
+    raise "forbidden: the form expired or the CSRF token was missing; reload the page and try again".
+  end
+end
+
+function forbidden_page(message as Text) as Map[Any, Any]
+  let content as Text be html.h1("Forbidden", message) + "<p><a href=\"/\">Back to the home page</a></p>".
+  return Web.add_header(Web.response(403, html.page({"title": "Forbidden", "site": "POORIA"}, content)), "content-type", "text/html; charset=utf-8").
+end
+
+function middleware() as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    attempt
+      verify_csrf(req).
+      return Conversion.expect_map(next(req)).
+    rescue e as Error
+      if Strings.starts_with(e.message, "redirect: ") then
+        return Web.redirect(Strings.slice(e.message, 10, Strings.length(e.message))).
+      end
+      if Strings.starts_with(e.message, "forbidden: ") then
+        return forbidden_page(Strings.slice(e.message, 11, Strings.length(e.message))).
+      end
+      if Strings.starts_with(e.message, "auth: ") then
+        return Web.add_header(Web.response(401, html.page({"title": "Sign in required", "site": "POORIA"}, html.h1("Sign in required", "This page needs an active session.") + "<p><a href=\"/login\">Sign in</a></p>")), "content-type", "text/html; charset=utf-8").
+      end
+      raise e.
+    end
+  end.
+end
+
+function install(app as Map[Any, Any], home as Text, authenticate as Func, scopes_for as Func) as Void
+  Web.get(app, "/login", function(req as Request) as Map[Any, Any]
+    let next_url as Text be "/".
+    if Collections.has(req.query, "next") then
+      set next_url to req.query["next"].
+    end
+    let content as Text be html.h1("Sign in", "Use one of the demo accounts listed in the project README.") + html.form("/login", "post", html.field("Email", html.input("email", "email", "", "you@example.com")) + html.field("Password", html.input("password", "password", "", "")) + "<input type=\"hidden\" name=\"next\" value=\"" + html.escape(next_url) + "\">" + html.button("Sign in")).
+    return Web.add_header(Web.html(html.page({"title": "Sign in", "site": "POORIA"}, content)), "content-type", "text/html; charset=utf-8").
+  end).
+  Web.post(app, "/login", function(req as Request) as Map[Any, Any]
+    let form as Map[Text, Text] be Web.parse_query(req.body).
+    let email as Text be "".
+    let secret_text as Text be "".
+    let next_url as Text be home.
+    if Collections.has(form, "email") then
+      set email to form["email"].
+    end
+    if Collections.has(form, "password") then
+      set secret_text to form["password"].
+    end
+    if Collections.has(form, "next") then
+      set next_url to form["next"].
+      if not Strings.starts_with(next_url, "/") or Strings.starts_with(next_url, "//") then
+        set next_url to home.
+      end
+    end
+    let user as Map[Any, Any] be Conversion.expect_map(authenticate(email, secret_text)).
+    if len(user) == 0 then
+      let content as Text be html.flash("Email or password is incorrect.", true) + html.h1("Sign in", "") + html.form("/login", "post", html.field("Email", html.input("email", "email", email, "you@example.com")) + html.field("Password", html.input("password", "password", "", "")) + html.button("Sign in")).
+      return Web.add_header(Web.html(html.page({"title": "Sign in", "site": "POORIA"}, content)), "content-type", "text/html; charset=utf-8").
+    end
+    let roles as List[Any] be values.list_of(user, "roles").
+    let granted as List[Any] be Conversion.expect_list(scopes_for(roles)).
+    let sid as Text be sessions.create(values.text_of(user, "id", ""), granted, 28800).
+    let resp as Map[Any, Any] be Web.redirect(next_url).
+    return Web.add_header(resp, "set-cookie", sessions.cookie(sid, 28800, false)).
+  end).
+  Web.post(app, "/logout", function(req as Request) as Map[Any, Any]
+    sessions.destroy(sessions.sid_from(req)).
+    let resp as Map[Any, Any] be Web.redirect(home).
+    return Web.add_header(resp, "set-cookie", sessions.clear_cookie()).
+  end).
+end
+

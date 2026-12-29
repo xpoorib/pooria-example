@@ -1,0 +1,76 @@
+# Role- and scope-based access control.
+#
+# A scope is a `Text` such as "posts:read". Grants support one wildcard
+# position at the end: "*" grants everything, "posts:*" grants every
+# "posts:" scope. Matching is exact otherwise - "posts:read" does not
+# grant "posts:read_all", because the comparison is whole-string.
+#
+# Roles are plain data supplied by the application:
+#   roles   = {"editor": ["posts:read", "posts:write"], "admin": ["*"]}
+# so this module never hard-codes an application policy.
+
+use Strings.
+use Collections.
+use Conversion.
+
+# Does one grant cover the required scope?
+function grant_covers(grant as Text, required as Text) as Bool
+  if grant == "*" then
+    return true.
+  end
+  if grant == required then
+    return true.
+  end
+  if Strings.ends_with(grant, ":*") then
+    let prefix as Text be Strings.slice(grant, 0, Strings.length(grant) - 1).
+    return Strings.starts_with(required, prefix).
+  end
+  return false.
+end
+
+# Does any grant cover the required scope?
+function allows(granted as List[Any], required as Text) as Bool
+  for g in granted do
+    if grant_covers(Conversion.expect_text(g), required) then
+      return true.
+    end
+  end
+  return false.
+end
+
+# Sorted, de-duplicated union of the permissions of several roles.
+# Unknown roles contribute nothing (the caller decides whether that is an
+# error; user creation in the projects validates role names first).
+function expand(role_map as Map[Any, Any], roles as List[Any]) as List[Any]
+  let out as List[Any] be [].
+  for r in roles do
+    let name as Text be Conversion.expect_text(r).
+    if Collections.has(role_map, name) then
+      let perms as List[Any] be Conversion.expect_list(role_map[name]).
+      for p in perms do
+        let scope as Text be Conversion.expect_text(p).
+        if not Collections.contains(out, scope) then
+          Collections.push(out, scope).
+        end
+      end
+    end
+  end
+  return Collections.sort(out).
+end
+
+# Roles in `roles` that the role map does not define.
+function unknown_roles(role_map as Map[Any, Any], roles as List[Any]) as List[Any]
+  let unknown as List[Any] be [].
+  for r in roles do
+    let name as Text be Conversion.expect_text(r).
+    if not Collections.has(role_map, name) then
+      Collections.push(unknown, name).
+    end
+  end
+  return unknown.
+end
+
+# Human-readable reason a permission check failed, used in error bodies.
+function denial(required as Text) as Text
+  return "missing required scope: " + required.
+end

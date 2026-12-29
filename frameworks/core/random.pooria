@@ -1,0 +1,131 @@
+# Randomness and encodings for identifiers, salts and session ids.
+#
+# POORIA 0.1 has no RNG native. This module reads /dev/urandom (the OS
+# CSPRNG) when the platform provides it; when it does not, it falls back to
+# a seeded Park-Miller generator that is NOT cryptographically secure.
+# `source()` reports which one produced the last value so callers and tests
+# can be honest about it. Never use the fallback for secrets.
+
+use Binary.
+use Encoding.
+use Strings.
+use Time.
+use Collections.
+use Conversion.
+
+# "os" when the last call came from /dev/urandom, "fallback" otherwise.
+let SOURCE be "".
+
+let STATE be 0.
+let SEEDED be false.
+
+function source() as Text
+  return SOURCE.
+end
+
+function secure_source_available() as Bool
+  attempt
+    let h be Binary.open("/dev/urandom", "read").
+    let b be Binary.read(h, 8).
+    Binary.close(h).
+    return len(b) == 8.
+  rescue e as Error
+    return false.
+  end
+end
+
+# Seed the fallback generator from the wall clock. Only used when the OS
+# random device is unavailable.
+function seed_fallback() as Void
+  if SEEDED then
+    return.
+  end
+  let s be Time.now() % 2147483647.
+  if s <= 0 then
+    set s to 1.
+  end
+  set STATE to s.
+  set SEEDED to true.
+end
+
+function next_fallback() as Int
+  seed_fallback().
+  set STATE to (STATE * 48271) % 2147483647.
+  return STATE.
+end
+
+function fallback_bytes(n as Int) as List[Any]
+  let out as List[Any] be [].
+  while len(out) < n do
+    Collections.push(out, next_fallback() % 256).
+  end
+  return out.
+end
+
+# n random bytes (1..4096). Uses the OS CSPRNG when available.
+function bytes(n as Int) as List[Any]
+  if n < 1 or n > 4096 then
+    raise "random: byte count must be 1..4096".
+  end
+  attempt
+    let h be Binary.open("/dev/urandom", "read").
+    let b be Binary.read(h, n).
+    Binary.close(h).
+    if len(b) == n then
+      set SOURCE to "os".
+      return b.
+    end
+  rescue e as Error
+    set SOURCE to "fallback".
+  end
+  set SOURCE to "fallback".
+  return fallback_bytes(n).
+end
+
+# Random integer in 0..upper-1 (rejection-free modulo; documented bias).
+function int_below(upper as Int) as Int
+  if upper < 1 then
+    raise "random: bound must be >= 1".
+  end
+  let b be bytes(4).
+  let v be Conversion.expect_int(b[0]) * 16777216 + Conversion.expect_int(b[1]) * 65536 + Conversion.expect_int(b[2]) * 256 + Conversion.expect_int(b[3]).
+  return v % upper.
+end
+
+function hex(n as Int) as Text
+  return Binary.to_hex(bytes(n)).
+end
+
+# Unpadded base64url (RFC 4648 section 5) used by tokens and password hashes.
+function base64url(data as List[Any]) as Text
+  let s be Strings.replace(Encoding.base64_encode(data), "+", "-").
+  set s to Strings.replace(s, "/", "_").
+  while Strings.ends_with(s, "=") do
+    set s to Strings.slice(s, 0, Strings.length(s) - 1).
+  end
+  return s.
+end
+
+function from_base64url(text as Text) as List[Any]
+  let s be Strings.replace(text, "-", "+").
+  set s to Strings.replace(s, "_", "/").
+  while Strings.length(s) % 4 != 0 do
+    set s to s + "=".
+  end
+  return Encoding.base64_decode(s).
+end
+
+# A URL-safe opaque identifier of n bytes (~1.33n characters).
+function token(n as Int) as Text
+  return base64url(bytes(n)).
+end
+
+# RFC 4122 version 4 UUID. The version and variant nibbles are set with
+# arithmetic because POORIA 0.1 has no bitwise operators.
+function uuid() as Text
+  let b be bytes(16).
+  set b[6] to 64 + Conversion.expect_int(b[6]) % 16.
+  set b[8] to 128 + Conversion.expect_int(b[8]) % 64.
+  let h be Binary.to_hex(b).
+  return Strings.slice(h, 0, 8) + "-" + Strings.slice(h, 8, 12) + "-" + Strings.slice(h, 12, 16) + "-" + Strings.slice(h, 16, 20) + "-" + Strings.slice(h, 20, 32).
+end

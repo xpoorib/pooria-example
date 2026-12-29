@@ -1,0 +1,151 @@
+# Schema declarations and migrations for ORM collections.
+#
+# The document store is schemaless by nature, so "schema" here means two
+# concrete things:
+#   1. a recorded field list per collection, used by the database manager
+#      and by the API documentation generator, and
+#   2. an applied-migrations ledger, so data backfills run exactly once.
+#
+# Both live in the ORM's __meta namespace in the same database file, so a
+# schema travels with the data it describes. A migration is a named
+# function; its name is recorded immediately after it runs, so re-running
+# migrate() with the same list
+# is therefore a no-op - which the test suite checks.
+
+use DB.
+use JSON.
+use Binary.
+use Conversion.
+use Collections.
+use Time.
+use Strings.
+use "../core/values".
+use "orm".
+
+fix SCHEMA_PREFIX be "__meta/schema/".
+fix APPLIED_PREFIX be "__meta/applied/".
+
+
+
+# Declare (or re-declare) the fields of a collection.
+# fields: {"title": {"type": "text", "required": true}, ...}
+
+
+
+
+
+# Has a migration with this name been applied?
+
+
+# Apply every pending migration in order. Each entry is
+#   {"name": "001-add-slug", "up": function() ... end}
+# Returns the names that were applied this run.
+
+
+# Summary used by the database manager and /api/v1/schema.
+
+function write_meta(db as Db, key_text as Text, value as Map[Any, Any]) as Void
+  if not DB.put(db, key_text, Binary.str_bytes(JSON.stringify(value))) then
+    raise "schema: metadata key is too large: " + key_text.
+  end
+end
+
+function read_meta(db as Db, key_text as Text) as Map[Any, Any]
+  let found as List[Any] be DB.get(db, key_text).
+  if len(found) < 2 then
+    return {}.
+  end
+  if Conversion.expect_int(found[0]) != 1 then
+    return {}.
+  end
+  let parsed as Any be JSON.parse(Binary.bytes_str(Conversion.expect_list(found[1]))).
+  if type_of(parsed) != "Map" then
+    return {}.
+  end
+  return Conversion.expect_map(parsed).
+end
+
+function define(db as Db, collection as Text, fields as Map[Any, Any]) as Map[Any, Any]
+  orm.check_collection(collection).
+  let record as Map[Any, Any] be {
+    "collection": collection,
+    "fields": fields,
+    "updated_at": values.iso_now()
+  }.
+  write_meta(db, SCHEMA_PREFIX + collection, record).
+  return record.
+end
+
+function get(db as Db, collection as Text) as Map[Any, Any]
+  return read_meta(db, SCHEMA_PREFIX + collection).
+end
+
+function fields_of(db as Db, collection as Text) as Map[Any, Any]
+  let s as Map[Any, Any] be get(db, collection).
+  return values.map_of(s, "fields").
+end
+
+function keys_with_prefix(db as Db, prefix as Text) as List[Any]
+  let out as List[Any] be [].
+  for k in DB.keys(db) do
+    let name as Text be Conversion.expect_text(k).
+    if Strings.starts_with(name, prefix) then
+      Collections.push(out, Strings.slice(name, Strings.length(prefix), Strings.length(name))).
+    end
+  end
+  return out.
+end
+
+function declared_collections(db as Db) as List[Any]
+  return keys_with_prefix(db, SCHEMA_PREFIX).
+end
+
+function applied(db as Db, name as Text) as Bool
+  return len(read_meta(db, APPLIED_PREFIX + name)) > 0.
+end
+
+function record_applied(db as Db, name as Text) as Void
+  write_meta(db, APPLIED_PREFIX + name, {"name": name, "applied_at": values.iso_now()}).
+end
+
+function migrate(db as Db, migrations as List[Any]) as List[Any]
+  let done as List[Any] be [].
+  for entry in migrations do
+    let m as Map[Any, Any] be Conversion.expect_map(entry).
+    let name as Text be values.text_of(m, "name", "").
+    if name == "" then
+      raise "schema: every migration needs a name".
+    end
+    if not applied(db, name) then
+      let up as Func be Conversion.expect_func(m["up"]).
+      # Deliberately not wrapped in a transaction: in POORIA 0.1 a commit
+      # leaves the page allocator behind, so records written after any
+      # transaction are lost when the process restarts (reproduced in
+      # docs/GAP-AUDIT.md). Migrations are written directly and each one is
+      # recorded immediately, which keeps re-running migrate() safe.
+      up().
+      record_applied(db, name).
+      Collections.push(done, name).
+    end
+  end
+  return done.
+end
+
+function migration_names(db as Db) as List[Any]
+  return keys_with_prefix(db, APPLIED_PREFIX).
+end
+
+function describe(db as Db, collections as List[Any]) as List[Any]
+  let out as List[Any] be [].
+  for c in collections do
+    let name as Text be Conversion.expect_text(c).
+    let s as Map[Any, Any] be get(db, name).
+    Collections.push(out, {
+      "collection": name,
+      "documents": orm.count(db, name),
+      "declared": len(s) > 0,
+      "fields": values.map_of(s, "fields")
+    }).
+  end
+  return out.
+end

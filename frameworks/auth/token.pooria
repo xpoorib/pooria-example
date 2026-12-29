@@ -1,0 +1,135 @@
+# Signed bearer tokens: compact JWS in the JWT shape (RFC 7519 structure),
+# HS256 only. A token is `<payload>.<signature>` where the signed input is
+# the fixed header `{"alg":"HS256","typ":"JWT"}` plus the payload, both
+# base64url, and the signature is HMAC-SHA256 under a shared secret.
+#
+# Deliberate properties:
+#   * The algorithm is fixed at HS256: a token that claims another "alg"
+#     is rejected, so the classic `alg: none` confusion does not apply.
+#   * The signature is computed over the received bytes, not over a
+#     re-serialised payload, so JSON key order cannot break verification.
+#   * `exp` and `iat` are seconds since the Unix epoch; a small leeway is
+#     allowed by callers for clock skew.
+#   * Tokens are bearer credentials: they carry their scopes, cannot be
+#     revoked before expiry, and must only travel over TLS. Revocation in
+#     this ecosystem is handled server-side by sessions.pooria.
+
+use JSON.
+use Binary.
+use Strings.
+use Conversion.
+use Collections.
+use Time.
+use "hmac".
+use "../core/random".
+
+fix HEADER be "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9".
+
+
+
+# Issue a token for `claims`. ttl_seconds <= 0 means "no expiry".
+
+
+# Verify a token and return its claims. Raises "token: ..." for every
+# failure mode (malformed, bad signature, unsupported algorithm, expired).
+
+# Compare two text values in time independent of where they differ.
+
+# Remaining lifetime in seconds (negative when expired). 0 when the token
+# carries no exp claim or cannot be parsed.
+
+function encode_payload(claims as Map[Any, Any]) as Text
+  return random.base64url(Binary.str_bytes(JSON.stringify(claims))).
+end
+
+function signature_for(input as Text, secret as Text) as Text
+  let mac be hmac.hmac_bytes_keyed(secret, Binary.str_bytes(input)).
+  return random.base64url(mac).
+end
+
+function sign(claims as Map[Any, Any], secret as Text, ttl_seconds as Int) as Text
+  if Strings.length(secret) < 16 then
+    raise "token: secret must be at least 16 characters".
+  end
+  let body as Map[Any, Any] be {"iat": Time.now() / 1000}.
+  for k in Collections.keys(claims) do
+    set body[Conversion.expect_text(k)] to claims[k].
+  end
+  if ttl_seconds > 0 then
+    set body["exp"] to Time.now() / 1000 + ttl_seconds.
+  end
+  let input as Text be HEADER + "." + encode_payload(body).
+  return input + "." + signature_for(input, secret).
+end
+
+function parts(token as Text) as List[Any]
+  return Strings.split(token, ".").
+end
+
+function constant_time_text_equal(a as Text, b as Text) as Bool
+  let diff be len(a) - len(b).
+  if diff < 0 then
+    set diff to -diff.
+  end
+  let n as Int be len(a).
+  if len(b) < n then
+    set n to len(b).
+  end
+  for i from 0 to n - 1 do
+    if a[i] != b[i] then
+      set diff to diff + 1.
+    end
+  end
+  return diff == 0.
+end
+
+function verify(token as Text, secret as Text, leeway_seconds as Int) as Map[Any, Any]
+  let p be parts(token).
+  if len(p) != 3 then
+    raise "token: malformed token".
+  end
+  let header_text as Text be Conversion.expect_text(p[0]).
+  if header_text != HEADER then
+    raise "token: unsupported header or algorithm".
+  end
+  let input as Text be Conversion.expect_text(p[0]) + "." + Conversion.expect_text(p[1]).
+  let expected_text as Text be signature_for(input, secret).
+  if not constant_time_text_equal(Conversion.expect_text(p[2]), expected_text) then
+    raise "token: bad signature".
+  end
+  let payload as Any be nil.
+  attempt
+    set payload to JSON.parse(Binary.bytes_str(random.from_base64url(Conversion.expect_text(p[1])))).
+  rescue e as Error
+    raise "token: payload is not valid base64url JSON".
+  end
+  if type_of(payload) != "Map" then
+    raise "token: payload must be a JSON object".
+  end
+  let claims as Map[Any, Any] be Conversion.expect_map(payload).
+  if Collections.has(claims, "exp") then
+    let exp as Int be 0.
+    attempt
+      set exp to Conversion.expect_int(claims["exp"]).
+    rescue e as Error
+      raise "token: exp must be an integer".
+    end
+    if Time.now() / 1000 > exp + leeway_seconds then
+      raise "token: expired".
+    end
+  end
+  return claims.
+end
+
+function seconds_left(claims as Map[Any, Any]) as Int
+  if not Collections.has(claims, "exp") then
+    return 0.
+  end
+  let exp as Int be 0.
+  attempt
+    set exp to Conversion.expect_int(claims["exp"]).
+  rescue e as Error
+    return 0.
+  end
+  return exp - Time.now() / 1000.
+end

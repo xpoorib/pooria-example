@@ -1,0 +1,384 @@
+# POORIA CLI - command dispatch, flag parsing, help and table output.
+#
+# Argument grammar:
+#   por run main.pooria <command> [positional...] [--flag] [--key=value]
+#                                  [-k value] [--key value] [--] [raw...]
+# Flags are collected into a map; `--help`/`-h` and `--version`/`-v` are
+# handled by run(). Exit codes: 0 success, 1 handler failure, 2 usage error.
+
+use IO.
+use Files.
+use Strings.
+use Conversion.
+use Collections.
+use "../core/values".
+
+
+
+
+
+
+
+# ---- output --------------------------------------------------------------
+
+
+
+
+
+# Dispatch one invocation. Returns the process exit code; prints help and
+# usage errors itself.
+
+# Convenience for a program entry point: exits non-zero on usage failure.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ---- argument sources ---------------------------------------------------
+#
+# POORIA 0.1 exposes no process argv beyond the script path (documented in
+# the toolchain's FRAMEWORK_COMPATIBILITY.md). A real CLI on this runtime
+# therefore has two honest fronts: an environment variable holding one
+# command line, or an interactive loop that reads lines from stdin. Both are
+# tokenised by words(), which understands single and double quotes so paths
+# and titles with spaces survive.
+
+
+# Run one command line from `env_name`, or enter a prompt loop reading stdin.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Returns the exit status instead of terminating the process, so the caller
+# can close the database (an unclosed DB leaves writes in the WAL).
+
+type CliApp {
+  name as Text,
+  version as Text,
+  description as Text,
+  commands as List[Any],
+  examples as List[Any]
+}
+
+type CliArgs {
+  command as Text,
+  positional as List[Any],
+  flags as Map[Any, Any]
+}
+
+
+
+
+# Parse argv (List[Text]) into a command, positional arguments and flags.
+
+function app(name as Text, version as Text, description as Text) as CliApp
+  return CliApp { name: name, version: version, description: description, commands: [], examples: [] }.
+end
+
+function command(a as CliApp, name as Text, summary as Text, handler as Func) as Void
+  Collections.push(a.commands, {"name": name, "summary": summary, "handler": handler}).
+end
+
+function example(a as CliApp, line as Text) as Void
+  Collections.push(a.examples, line).
+end
+
+function parse(argv as List[Any]) as CliArgs
+  let positional as List[Any] be [].
+  let flags as Map[Any, Any] be {}.
+  let command_name as Text be "".
+  let i be 0.
+  let stop_flags be false.
+  while i < len(argv) do
+    let raw as Text be Conversion.expect_text(argv[i]).
+    if not stop_flags and raw == "--" then
+      set stop_flags to true.
+    else if not stop_flags and Strings.starts_with(raw, "--") then
+      let body as Text be Strings.slice(raw, 2, Strings.length(raw)).
+      let eq as Int be Strings.find(body, "=").
+      if eq >= 0 then
+        set flags[Strings.slice(body, 0, eq)] to Strings.slice(body, eq + 1, Strings.length(body)).
+      else if i + 1 < len(argv) then
+        let next_value as Text be Conversion.expect_text(argv[i + 1]).
+        let looks_like_flag as Bool be Strings.starts_with(next_value, "-") and Strings.length(next_value) > 1.
+        if looks_like_flag then
+          set flags[body] to true.
+        else
+          set flags[body] to next_value.
+          set i to i + 1.
+        end
+      else
+        set flags[body] to true.
+      end
+    else if not stop_flags and Strings.starts_with(raw, "-") and Strings.length(raw) > 1 then
+      let body as Text be Strings.slice(raw, 1, Strings.length(raw)).
+      if i + 1 < len(argv) then
+        let next_value as Text be Conversion.expect_text(argv[i + 1]).
+        let looks_like_flag as Bool be Strings.starts_with(next_value, "-") and Strings.length(next_value) > 1.
+        if looks_like_flag then
+          set flags[body] to true.
+        else
+          set flags[body] to next_value.
+          set i to i + 1.
+        end
+      else
+        set flags[body] to true.
+      end
+    else
+      let is_command as Bool be command_name == "" and not stop_flags.
+      if is_command then
+        set command_name to raw.
+      end
+      if not is_command then
+        Collections.push(positional, raw).
+      end
+    end
+    set i to i + 1.
+  end
+  return CliArgs { command: command_name, positional: positional, flags: flags }.
+end
+
+function flag_text(args as CliArgs, name as Text, fallback as Text) as Text
+  if not Collections.has(args.flags, name) then
+    return fallback.
+  end
+  let v as Any be args.flags[name].
+  if type_of(v) == "Bool" then
+    return "true".
+  end
+  return values.text_of({"v": v}, "v", fallback).
+end
+
+function flag_int(args as CliArgs, name as Text, fallback as Int) as Int
+  if not Collections.has(args.flags, name) then
+    return fallback.
+  end
+  let raw as Text be flag_text(args, name, "").
+  return values.int_of({"v": raw}, "v", fallback).
+end
+
+function flag_bool(args as CliArgs, name as Text) as Bool
+  if not Collections.has(args.flags, name) then
+    return false.
+  end
+  let v as Any be args.flags[name].
+  if type_of(v) == "Bool" then
+    return Conversion.expect_bool(v).
+  end
+  let raw as Text be values.text_of({"v": v}, "v", "").
+  return raw == "true" or raw == "1" or raw == "yes" or raw == "".
+end
+
+function positional(args as CliArgs, index as Int, fallback as Text) as Text
+  if index < 0 or index >= len(args.positional) then
+    return fallback.
+  end
+  return Conversion.expect_text(args.positional[index]).
+end
+
+function require_positional(args as CliArgs, index as Int, label as Text) as Text
+  if index >= len(args.positional) then
+    IO.die("missing argument: " + label).
+  end
+  return Conversion.expect_text(args.positional[index]).
+end
+
+function row_line(cells as List[Any], widths as List[Any]) as Text
+  let out as Text be "".
+  let i be 0.
+  while i < len(cells) do
+    let text as Text be values.text_of({"v": cells[i]}, "v", "").
+    let w as Int be 0.
+    if i < len(widths) then
+      set w to Conversion.expect_int(widths[i]).
+    end
+    let padded as Text be text.
+    while Strings.length(padded) < w do
+      set padded to padded + " ".
+    end
+    set out to out + padded + "  ".
+    set i to i + 1.
+  end
+  return out.
+end
+
+function table(headers as List[Any], rows as List[Any]) as Text
+  let widths as List[Any] be [].
+  for h in headers do
+    Collections.push(widths, Strings.length(Conversion.expect_text(h))).
+  end
+  for row in rows do
+    let cells as List[Any] be Conversion.expect_list(row).
+    let i be 0.
+    while i < len(cells) do
+      let len_cell as Int be Strings.length(values.text_of({"v": cells[i]}, "v", "")).
+      if i < len(widths) then
+        if len_cell > Conversion.expect_int(widths[i]) then
+          set widths[i] to len_cell.
+        end
+      else
+        Collections.push(widths, len_cell).
+      end
+      set i to i + 1.
+    end
+  end
+  let out as Text be "".
+  set out to out + row_line(headers, widths) + "\n".
+  let sep as Text be "".
+  for w in widths do
+    let n as Int be Conversion.expect_int(w).
+    let dashes be "".
+    for k from 1 to n do
+      set dashes to dashes + "-".
+    end
+    set sep to sep + dashes + "  ".
+  end
+  set out to out + sep + "\n".
+  for row in rows do
+    set out to out + row_line(Conversion.expect_list(row), widths) + "\n".
+  end
+  return out.
+end
+
+function kv(label as Text, value as Text) as Text
+  return label + ": " + value.
+end
+
+function usage(a as CliApp) as Text
+  let out as Text be a.name + " " + a.version + " - " + a.description + "\n\nUsage:\n  " + a.name + " <command> [options] [arguments]\n\nCommands:\n".
+  for c in a.commands do
+    let m as Map[Any, Any] be Conversion.expect_map(c).
+    set out to out + "  " + values.text_of(m, "name", "") + "  " + values.text_of(m, "summary", "") + "\n".
+  end
+  if len(a.examples) > 0 then
+    set out to out + "\nExamples:\n".
+    for e in a.examples do
+      set out to out + "  " + Conversion.expect_text(e) + "\n".
+    end
+  end
+  return out + "\nOptions:\n  -h, --help     show this help\n  -v, --version  show the version\n".
+end
+
+function run(a as CliApp, argv as List[Any]) as Int
+  let args as CliArgs be parse(argv).
+  if flag_bool(args, "version") or flag_bool(args, "v") then
+    print(a.name + " " + a.version).
+    return 0.
+  end
+  if args.command == "" or args.command == "help" or flag_bool(args, "help") or flag_bool(args, "h") then
+    print(usage(a)).
+    return 0.
+  end
+  for c in a.commands do
+    let m as Map[Any, Any] be Conversion.expect_map(c).
+    if values.text_of(m, "name", "") == args.command then
+      let handler as Func be Conversion.expect_func(m["handler"]).
+      return Conversion.expect_int(handler(args)).
+    end
+  end
+  print("unknown command: " + args.command).
+  print(usage(a)).
+  return 2.
+end
+
+function main(a as CliApp, argv as List[Any]) as Void
+  let code as Int be run(a, argv).
+  if code != 0 then
+    IO.die("exited with status " + to_text(code)).
+  end
+end
+
+function words(line as Text) as List[Any]
+  let out as List[Any] be [].
+  let current as Text be "".
+  let quote as Text be "".
+  let has as Bool be false.
+  for ch in line do
+    let c as Text be Conversion.expect_text(ch).
+    let quoted as Bool be quote != "".
+    if quoted then
+      if c == quote then
+        set quote to "".
+      else
+        set current to current + c.
+        set has to true.
+      end
+    end
+    if not quoted then
+      let opening as Bool be c == "'" or c == "\"".
+      let space as Bool be c == " ".
+      if opening then
+        set quote to c.
+        set has to true.
+      end
+      if not opening then
+        if space then
+          if has then
+            Collections.push(out, current).
+            set current to "".
+            set has to false.
+          end
+        end
+        if not space then
+          set current to current + c.
+          set has to true.
+        end
+      end
+    end
+  end
+  if has then
+    Collections.push(out, current).
+  end
+  return out.
+end
+
+function prompt_loop(a as CliApp, prompt as Text) as Void
+  let line as Text be IO.line().
+  while line != "" do
+    print("exit " + to_text(run(a, words(line)))).
+    print(prompt + " ").
+    set line to IO.line().
+  end
+end
+
+function dispatch(a as CliApp, env_name as Text, prompt as Text) as Int
+  let raw as Text be Files.env(env_name).
+  let interactive as Bool be raw == "".
+  if interactive then
+    print(usage(a)).
+    print("interactive mode: type one command per line, blank line to quit.").
+  end
+  if interactive then
+    prompt_loop(a, prompt).
+  end
+  if not interactive then
+    return run(a, words(raw)).
+  end
+  return 0.
+end

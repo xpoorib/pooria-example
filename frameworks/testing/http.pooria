@@ -1,0 +1,226 @@
+# In-process HTTP test helpers.
+#
+# Routes are exercised through Web.dispatch - the same function the socket
+# server calls - so tests cover routing, middleware, authentication and
+# serialisation without opening a port or shelling out to curl. The
+# repository also has tools/smoke.sh, which drives real sockets against a
+# running server; these helpers are for fast, deterministic unit-level
+# coverage of handler behaviour.
+
+use Web.
+use JSON.
+use Strings.
+use Conversion.
+use Collections.
+
+# Build a Request and dispatch it through the app.
+# `path` may carry a query string ("/items?page=2").
+function request(app as Map[Any, Any], method as Text, path as Text, body as Text, headers as Map[Text, Text]) as Map[Any, Any]
+  let raw_path as Text be path.
+  let query_text as Text be "".
+  let q as Int be Strings.find(path, "?").
+  if q >= 0 then
+    set raw_path to Strings.slice(path, 0, q).
+    set query_text to Strings.slice(path, q + 1, Strings.length(path)).
+  end
+  let req be Request {
+    method: Strings.upper(method),
+    path: raw_path,
+    query: Web.parse_query(query_text),
+    params: {},
+    headers: headers,
+    body: body
+  }.
+  return Web.dispatch(app, req).
+end
+
+function get(app as Map[Any, Any], path as Text) as Map[Any, Any]
+  return request(app, "GET", path, "", {}).
+end
+
+function post(app as Map[Any, Any], path as Text, body as Text) as Map[Any, Any]
+  let headers as Map[Text, Text] be {"content-type": "application/json"}.
+  return request(app, "POST", path, body, headers).
+end
+
+function put(app as Map[Any, Any], path as Text, body as Text) as Map[Any, Any]
+  let headers as Map[Text, Text] be {"content-type": "application/json"}.
+  return request(app, "PUT", path, body, headers).
+end
+
+function patch(app as Map[Any, Any], path as Text, body as Text) as Map[Any, Any]
+  let headers as Map[Text, Text] be {"content-type": "application/json"}.
+  return request(app, "PATCH", path, body, headers).
+end
+
+function del(app as Map[Any, Any], path as Text) as Map[Any, Any]
+  return request(app, "DELETE", path, "", {}).
+end
+
+function auth_headers(token as Text) as Map[Text, Text]
+  return {"authorization": "Bearer " + token, "content-type": "application/json"}.
+end
+
+function with_auth(app as Map[Any, Any], method as Text, path as Text, body as Text, token as Text) as Map[Any, Any]
+  return request(app, method, path, body, auth_headers(token)).
+end
+
+# ---- response access -----------------------------------------------------
+
+function status(resp as Map[Any, Any]) as Int
+  if not Collections.has(resp, "status") then
+    return 0.
+  end
+  return Conversion.expect_int(resp["status"]).
+end
+
+function body(resp as Map[Any, Any]) as Text
+  if not Collections.has(resp, "body") then
+    return "".
+  end
+  return Conversion.expect_text(resp["body"]).
+end
+
+function header(resp as Map[Any, Any], name as Text) as Text
+  if not Collections.has(resp, "headers") then
+    return "".
+  end
+  let hs as Map[Any, Any] be Conversion.expect_map(resp["headers"]).
+  if not Collections.has(hs, Strings.lower(name)) then
+    return "".
+  end
+  return Conversion.expect_text(hs[Strings.lower(name)]).
+end
+
+# Parsed JSON body (Any). Empty body yields nil.
+function json(resp as Map[Any, Any]) as Any
+  let text as Text be body(resp).
+  if text == "" then
+    return nil.
+  end
+  return JSON.parse(text).
+end
+
+# The "data" member of an API success envelope, or {} when absent.
+function data(resp as Map[Any, Any]) as Map[Any, Any]
+  let payload as Any be json(resp).
+  if type_of(payload) != "Map" then
+    return {}.
+  end
+  let m as Map[Any, Any] be Conversion.expect_map(payload).
+  if not Collections.has(m, "data") then
+    return {}.
+  end
+  if type_of(m["data"]) != "Map" then
+    return {}.
+  end
+  return Conversion.expect_map(m["data"]).
+end
+
+# The "error" member of an API error envelope, or {} when absent.
+function error_of(resp as Map[Any, Any]) as Map[Any, Any]
+  let payload as Any be json(resp).
+  if type_of(payload) != "Map" then
+    return {}.
+  end
+  let m as Map[Any, Any] be Conversion.expect_map(payload).
+  if not Collections.has(m, "error") then
+    return {}.
+  end
+  if type_of(m["error"]) != "Map" then
+    return {}.
+  end
+  return Conversion.expect_map(m["error"]).
+end
+
+function error_code(resp as Map[Any, Any]) as Text
+  let e as Map[Any, Any] be error_of(resp).
+  if not Collections.has(e, "code") then
+    return "".
+  end
+  return Conversion.expect_text(e["code"]).
+end
+
+# ---- browser-style helpers ----------------------------------------------
+
+# application/x-www-form-urlencoded body. Test payloads use URL-safe values
+# (emails, slugs, titles without & or =), so no percent-encoding is applied
+# here; production forms encode on the client side.
+function form_body(fields as Map[Any, Any]) as Text
+  let parts as List[Any] be [].
+  for k in Collections.keys(fields) do
+    Collections.push(parts, Conversion.expect_text(k) + "=" + values_text(fields[k])).
+  end
+  return Strings.join(parts, "&").
+end
+
+function values_text(v as Any) as Text
+  if type_of(v) == "Text" then
+    return Conversion.expect_text(v).
+  end
+  return to_text(v).
+end
+
+# Submit a form as a browser would, carrying the session cookie.
+function submit(app as Map[Any, Any], path as Text, fields as Map[Any, Any], cookie as Text) as Map[Any, Any]
+  let headers as Map[Text, Text] be {"content-type": "application/x-www-form-urlencoded"}.
+  if cookie != "" then
+    set headers["cookie"] to "pooria_sid=" + cookie.
+  end
+  return request(app, "POST", path, form_body(fields), headers).
+end
+
+function browser_get(app as Map[Any, Any], path as Text, cookie as Text) as Map[Any, Any]
+  let headers as Map[Text, Text] be {}.
+  if cookie != "" then
+    set headers["cookie"] to "pooria_sid=" + cookie.
+  end
+  return request(app, "GET", path, "", headers).
+end
+
+# Session id from a Set-Cookie response header ("" when absent).
+function session_cookie(resp as Map[Any, Any]) as Text
+  let raw as Text be header(resp, "set-cookie").
+  if raw == "" then
+    return "".
+  end
+  let marker as Text be "pooria_sid=".
+  let at as Int be Strings.find(raw, marker).
+  if at < 0 then
+    return "".
+  end
+  let start as Int be at + Strings.length(marker).
+  let end_at as Int be Strings.find(Strings.slice(raw, start, Strings.length(raw)), ";").
+  if end_at < 0 then
+    return Strings.slice(raw, start, Strings.length(raw)).
+  end
+  return Strings.slice(raw, start, start + end_at).
+end
+
+# Login through the HTML form and return the session cookie.
+function login_form(app as Map[Any, Any], email as Text, password as Text) as Text
+  let fields as Map[Any, Any] be {"email": email, "password": password, "next": "/"}.
+  let resp be submit(app, "/login", fields, "").
+  return session_cookie(resp).
+end
+
+# CSRF token embedded in a page's forms.
+function extract_csrf(markup as Text) as Text
+  let marker as Text be "name=\"_csrf\" value=\"".
+  let at as Int be Strings.find(markup, marker).
+  if at < 0 then
+    return "".
+  end
+  let start as Int be at + Strings.length(marker).
+  let rest as Text be Strings.slice(markup, start, Strings.length(markup)).
+  let close as Int be Strings.find(rest, "\"").
+  if close < 0 then
+    return "".
+  end
+  return Strings.slice(rest, 0, close).
+end
+
+# Fetch a page with the session and pull out its CSRF token.
+function csrf_token(app as Map[Any, Any], path as Text, cookie as Text) as Text
+  return extract_csrf(body(browser_get(app, path, cookie))).
+end

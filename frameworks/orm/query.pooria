@@ -1,0 +1,342 @@
+# In-memory query layer for ORM collections: filters, sorting, search and
+# pagination, plus a parser for REST-style query strings.
+#
+# Supported filter operators (all on one field):
+#   eq (default)   neq   lt   lte   gt   gte   contains   starts_with
+# Values from a query string are text; comparisons coerce the stored value
+# to text for eq/neq/contains/starts_with, and parse numbers for the
+# ordering operators when the stored value is numeric. Type mismatches are
+# simply false - a filter never raises, so a bad query returns an empty
+# page rather than a 500.
+#
+# Query-string grammar (all optional):
+#   ?filter[status]=draft&filter[views][gte]=100&sort=-created_at
+#   &page=2&per_page=20&q=search+text
+# `sort` is a field name, prefixed with "-" for descending. Unknown
+# parameters are ignored, which keeps URLs forward compatible.
+
+use Conversion.
+use Collections.
+use Strings.
+use "../core/values".
+
+fix MAX_PER_PAGE be 100.
+fix DEFAULT_PER_PAGE be 20.
+
+# ---- comparisons ---------------------------------------------------------
+
+function as_num(value as Any) as Num
+  if type_of(value) == "Int" then
+    return Conversion.expect_num(value).
+  end
+  if type_of(value) == "Num" then
+    return Conversion.expect_num(value).
+  end
+  return 0.0.
+end
+
+function is_number(value as Any) as Bool
+  return type_of(value) == "Int" or type_of(value) == "Num".
+end
+
+function text_value(value as Any) as Text
+  if type_of(value) == "Text" then
+    return Conversion.expect_text(value).
+  end
+  if type_of(value) == "Int" or type_of(value) == "Num" or type_of(value) == "Bool" then
+    return to_text(value).
+  end
+  return "".
+end
+
+# Does one document satisfy one filter? `op` defaults to "eq".
+function matches(doc as Map[Any, Any], field as Text, op as Text, want as Any) as Bool
+  if not Collections.has(doc, field) then
+    return op == "neq".
+  end
+  let have as Any be doc[field].
+  if op == "eq" then
+    if is_number(have) and is_number(want) then
+      return as_num(have) == as_num(want).
+    end
+    return text_value(have) == text_value(want).
+  end
+  if op == "neq" then
+    if is_number(have) and is_number(want) then
+      return as_num(have) != as_num(want).
+    end
+    return text_value(have) != text_value(want).
+  end
+  if op == "contains" then
+    return Strings.contains(Strings.lower(text_value(have)), Strings.lower(text_value(want))).
+  end
+  if op == "starts_with" then
+    return Strings.starts_with(Strings.lower(text_value(have)), Strings.lower(text_value(want))).
+  end
+  if op == "in" then
+    let items as List[Any] be Conversion.expect_list(want).
+    for item in items do
+      if text_value(have) == text_value(item) then
+        return true.
+      end
+    end
+    return false.
+  end
+  if is_number(have) and is_number(want) then
+    let a as Num be as_num(have).
+    let b as Num be as_num(want).
+    if op == "lt" then
+      return a < b.
+    end
+    if op == "lte" then
+      return a <= b.
+    end
+    if op == "gt" then
+      return a > b.
+    end
+    if op == "gte" then
+      return a >= b.
+    end
+    return false.
+  end
+  let x as Text be text_value(have).
+  let y as Text be text_value(want).
+  if op == "lt" then
+    return x < y.
+  end
+  if op == "lte" then
+    return x <= y.
+  end
+  if op == "gt" then
+    return x > y.
+  end
+  if op == "gte" then
+    return x >= y.
+  end
+  return false.
+end
+
+# Apply a map of field -> wanted value (equality) plus optional
+# field -> {"op": .., "value": ..} entries.
+function filter(docs as List[Any], spec as Map[Any, Any]) as List[Any]
+  let out as List[Any] be [].
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let keep be true.
+    for field in Collections.keys(spec) do
+      if keep then
+        let name as Text be Conversion.expect_text(field).
+        let want as Any be spec[field].
+        let op as Text be "eq".
+        let value as Any be want.
+        if type_of(want) == "Map" then
+          let m as Map[Any, Any] be Conversion.expect_map(want).
+          set op to values.text_of(m, "op", "eq").
+          set value to m["value"].
+        end
+        if not matches(doc, name, op, value) then
+          set keep to false.
+        end
+      end
+    end
+    if keep then
+      Collections.push(out, doc).
+    end
+  end
+  return out.
+end
+
+# Stable insertion sort by one field. Missing fields sort last.
+function sort_by(docs as List[Any], field as Text, descending as Bool) as List[Any]
+  let out as List[Any] be [].
+  for d in docs do
+    Collections.push(out, d).
+  end
+  let i be 1.
+  while i < len(out) do
+    let cur as Map[Any, Any] be Conversion.expect_map(out[i]).
+    let pos be i.
+    let scanning be true.
+    while scanning and pos > 0 do
+      let prev as Map[Any, Any] be Conversion.expect_map(out[pos - 1]).
+      let before be compares_before(cur, prev, field, descending).
+      if before then
+        set out[pos] to prev.
+        set pos to pos - 1.
+      else
+        set scanning to false.
+      end
+    end
+    set out[pos] to cur.
+    set i to i + 1.
+  end
+  return out.
+end
+
+function compares_before(a as Map[Any, Any], b as Map[Any, Any], field as Text, descending as Bool) as Bool
+  let a_has as Bool be Collections.has(a, field).
+  let b_has as Bool be Collections.has(b, field).
+  if a_has and not b_has then
+    return true.
+  end
+  if b_has and not a_has then
+    return false.
+  end
+  if not a_has then
+    return false.
+  end
+  let av as Any be a[field].
+  let bv as Any be b[field].
+  let less be false.
+  let equal be false.
+  if is_number(av) and is_number(bv) then
+    set less to as_num(av) < as_num(bv).
+    set equal to as_num(av) == as_num(bv).
+  else
+    set less to text_value(av) < text_value(bv).
+    set equal to text_value(av) == text_value(bv).
+  end
+  if equal then
+    # stable tie-break on id, so paging is deterministic
+    return values.text_of(a, "id", "") < values.text_of(b, "id", "").
+  end
+  if descending then
+    return not less.
+  end
+  return less.
+end
+
+# Paginate a list. Page numbers are 1-based; out-of-range pages return an
+# empty item list with correct metadata.
+function paginate(docs as List[Any], page as Int, per_page as Int) as Map[Any, Any]
+  let size as Int be values.clamp_int(per_page, 1, MAX_PER_PAGE).
+  let total as Int be len(docs).
+  let pages as Int be (total + size - 1) / size.
+  let current as Int be page.
+  if current < 1 then
+    set current to 1.
+  end
+  let items as List[Any] be [].
+  let start as Int be (current - 1) * size.
+  let i as Int be start.
+  while i < total and i < start + size do
+    Collections.push(items, docs[i]).
+    set i to i + 1.
+  end
+  return {
+    "items": items,
+    "page": current,
+    "per_page": size,
+    "total": total,
+    "pages": pages
+  }.
+end
+
+# Score a document by how many of the search words appear in its searchable
+# fields (case-insensitive substring match). Returns 0 when nothing matches.
+function score(doc as Map[Any, Any], fields as List[Any], terms as List[Any]) as Int
+  let hits be 0.
+  for f in fields do
+    let field as Text be Conversion.expect_text(f).
+    # documents are schema-light: a missing field counts as no match rather
+    # than a runtime fault
+    if Collections.has(doc, field) then
+      let haystack as Text be Strings.lower(text_value(doc[field])).
+      for t in terms do
+        let term as Text be Strings.lower(Conversion.expect_text(t)).
+        if Strings.length(term) > 1 and Strings.contains(haystack, term) then
+          set hits to hits + 1.
+        end
+      end
+    end
+  end
+  return hits.
+end
+
+# Full-text-ish search over the given fields: every term must appear
+# somewhere, results ordered by score then by the sort field.
+function search(docs as List[Any], fields as List[Any], query as Text) as List[Any]
+  let terms as List[Any] be values.words(query).
+  if len(terms) == 0 then
+    return docs.
+  end
+  let scored as List[Any] be [].
+  for d in docs do
+    let doc as Map[Any, Any] be Conversion.expect_map(d).
+    let s as Int be score(doc, fields, terms).
+    if s > 0 then
+      let copy as Map[Any, Any] be values.copy(doc).
+      set copy["_score"] to s.
+      Collections.push(scored, copy).
+    end
+  end
+  return sort_by(scored, "_score", true).
+end
+
+# ---- query-string parsing ------------------------------------------------
+
+# Turn Web's flat query map into a query plan. Recognised keys:
+#   filter[field]=value, filter[field][op]=value, sort, page, per_page, q
+function parse_params(query as Map[Text, Text]) as Map[Any, Any]
+  let filters as Map[Any, Any] be {}.
+  let sort_field as Text be "".
+  let descending be false.
+  let page be 1.
+  let per_page be DEFAULT_PER_PAGE.
+  let q as Text be "".
+  for k in Collections.keys(query) do
+    let name as Text be Conversion.expect_text(k).
+    let value as Text be query[name].
+    if Strings.starts_with(name, "filter[") and Strings.ends_with(name, "]") then
+      let inner as Text be Strings.slice(name, 7, Strings.length(name) - 1).
+      if Strings.contains(inner, "][") then
+        let parts as List[Any] be Strings.split(inner, "][").
+        let field as Text be Conversion.expect_text(parts[0]).
+        let op as Text be Conversion.expect_text(parts[1]).
+        set filters[field] to {"op": op, "value": value}.
+      else
+        set filters[inner] to value.
+      end
+    else if name == "sort" then
+      if Strings.starts_with(value, "-") then
+        set sort_field to Strings.slice(value, 1, Strings.length(value)).
+        set descending to true.
+      else
+        set sort_field to value.
+      end
+    else if name == "page" then
+      set page to values.int_of({"page": value}, "page", 1).
+    else if name == "per_page" then
+      set per_page to values.clamp_int(values.int_of({"per_page": value}, "per_page", DEFAULT_PER_PAGE), 1, MAX_PER_PAGE).
+    else if name == "q" then
+      set q to value.
+    end
+  end
+  return {
+    "filters": filters,
+    "sort": sort_field,
+    "descending": descending,
+    "page": page,
+    "per_page": per_page,
+    "q": q
+  }.
+end
+
+# Run a parsed plan over a collection's documents. `searchable` lists the
+# fields the free-text `q` parameter looks at.
+function run(docs as List[Any], plan as Map[Any, Any], searchable as List[Any]) as Map[Any, Any]
+  let rows as List[Any] be docs.
+  let q as Text be values.text_of(plan, "q", "").
+  if q != "" then
+    set rows to search(rows, searchable, q).
+  end
+  let filters as Map[Any, Any] be values.map_of(plan, "filters").
+  if len(filters) > 0 then
+    set rows to filter(rows, filters).
+  end
+  let sort_field as Text be values.text_of(plan, "sort", "").
+  if sort_field != "" then
+    set rows to sort_by(rows, sort_field, values.bool_of(plan, "descending", false)).
+  end
+  return paginate(rows, values.int_of(plan, "page", 1), values.int_of(plan, "per_page", DEFAULT_PER_PAGE)).
+end

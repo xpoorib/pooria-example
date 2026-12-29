@@ -1,0 +1,263 @@
+# SHA-256 (FIPS 180-4) implemented in pure POORIA.
+#
+# The POORIA 0.1 toolchain ships no cryptographic natives
+# (see the upstream spec, section 12.11: "no cryptographic hashing"), so this
+# module implements the real compression function from the standard with
+# integer arithmetic only. POORIA 0.1 has no bitwise operators, so:
+#
+#   * XOR is computed through a 16x16 nibble table and recursive halving.
+#   * AND uses the identity  a & b == (a + b - (a ^ b)) / 2.
+#   * Rotate-right uses division and multiplication by precomputed powers.
+#
+# Every word is a 32-bit unsigned value carried in an Int (64-bit).
+#
+# Cost: this is an interpreted implementation. On the reference VM one
+# 64-byte block costs roughly 1 ms (see docs/security.md for measurements),
+# which is why the password KDF in kdf.pooria uses a deliberately low
+# iteration default. It is correct SHA-256, not a toy digest: the test suite
+# checks it against FIPS 180-4, RFC 4231 (HMAC) and RFC 7914-style vectors.
+
+use Binary.
+use Collections.
+use Conversion.
+
+fix MASK be 4294967296.
+fix MAX_BITS be 4294967296.
+
+# Round constants: first 32 bits of the fractional parts of the cube roots
+# of the first 64 primes (FIPS 180-4 section 4.2.2).
+let ROUND_K as List[Int] be [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+  0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+  0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+  0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+  0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+].
+
+# Initial hash value: first 32 bits of the fractional parts of the square
+# roots of the first 8 primes (FIPS 180-4 section 5.3.3).
+let INIT_H as List[Int] be [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+].
+
+# Powers of two, index 0..32, used for rotate/shift without bit operators.
+let POW2 as List[Int] be [
+  1, 2, 4, 8, 16, 32, 64, 128,
+  256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+  65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
+  16777216, 33554432, 67108864, 134217728, 268435456, 536870912,
+  1073741824, 2147483648, 4294967296
+].
+
+# ---- bit arithmetic helpers ---------------------------------------------
+
+let XOR4 as List[List[Int]] be [].
+
+function build_xor4() as Void
+  for a from 0 to 15 do
+    let row as List[Int] be [].
+    for b from 0 to 15 do
+      let v be 0.
+      let bit be 1.
+      let x be a.
+      let y be b.
+      for i from 1 to 4 do
+        if x % 2 != y % 2 then
+          set v to v + bit.
+        end
+        set bit to bit * 2.
+        set x to x / 2.
+        set y to y / 2.
+      end
+      Collections.push(row, v).
+    end
+    Collections.push(XOR4, row).
+  end
+end
+
+build_xor4().
+
+function xor4(a as Int, b as Int) as Int
+  return XOR4[a][b].
+end
+
+function xor8(a as Int, b as Int) as Int
+  return xor4(a / 16, b / 16) * 16 + xor4(a % 16, b % 16).
+end
+
+function xor16(a as Int, b as Int) as Int
+  return xor8(a / 256, b / 256) * 256 + xor8(a % 256, b % 256).
+end
+
+# Exclusive or of two 32-bit words.
+function xor32(a as Int, b as Int) as Int
+  return xor16(a / 65536, b / 65536) * 65536 + xor16(a % 65536, b % 65536).
+end
+
+# Bitwise and of two 32-bit words: a & b == (a + b - (a ^ b)) / 2.
+function and32(a as Int, b as Int) as Int
+  return (a + b - xor32(a, b)) / 2.
+end
+
+# Complement of a 32-bit word.
+function not32(a as Int) as Int
+  return 4294967295 - a.
+end
+
+# Addition modulo 2^32.
+function add32(a as Int, b as Int) as Int
+  return (a + b) % MASK.
+end
+
+# Rotate a 32-bit word right by n bits (1 <= n <= 31).
+function rotr(x as Int, n as Int) as Int
+  let low as Int be x % POW2[n].
+  let high as Int be x / POW2[n].
+  return (high + low * POW2[32 - n]) % MASK.
+end
+
+# Logical shift right of a 32-bit word.
+function shr(x as Int, n as Int) as Int
+  return x / POW2[n].
+end
+
+# ---- compression ---------------------------------------------------------
+
+# One SHA-256 block (exactly 64 bytes) applied to the working state h.
+function compress(h as List[Int], block as List[Int], offset as Int) as Void
+  let w as List[Int] be [].
+  for i from 0 to 15 do
+    let p as Int be offset + i * 4.
+    let word as Int be block[p] * 16777216 + block[p + 1] * 65536 + block[p + 2] * 256 + block[p + 3].
+    Collections.push(w, word).
+  end
+  for i from 16 to 63 do
+    let w15 as Int be w[i - 15].
+    let w2 as Int be w[i - 2].
+    let s0 be xor32(xor32(rotr(w15, 7), rotr(w15, 18)), shr(w15, 3)).
+    let s1 be xor32(xor32(rotr(w2, 17), rotr(w2, 19)), shr(w2, 10)).
+    let next be add32(add32(add32(s1, w[i - 16]), s0), w[i - 7]).
+    Collections.push(w, next).
+  end
+  let a as Int be h[0].
+  let b as Int be h[1].
+  let c as Int be h[2].
+  let d as Int be h[3].
+  let e as Int be h[4].
+  let f as Int be h[5].
+  let g as Int be h[6].
+  let hh as Int be h[7].
+  for i from 0 to 63 do
+    let s1 be xor32(xor32(rotr(e, 6), rotr(e, 11)), rotr(e, 25)).
+    let ch be xor32(g, and32(e, xor32(f, g))).
+    let t1 be add32(add32(add32(add32(hh, s1), ch), ROUND_K[i]), w[i]).
+    let s0 be xor32(xor32(rotr(a, 2), rotr(a, 13)), rotr(a, 22)).
+    let maj be xor32(a, and32(xor32(a, b), xor32(a, c))).
+    let t2 be add32(s0, maj).
+    set hh to g.
+    set g to f.
+    set f to e.
+    set e to add32(d, t1).
+    set d to c.
+    set c to b.
+    set b to a.
+    set a to add32(t1, t2).
+  end
+  set h[0] to add32(h[0], a).
+  set h[1] to add32(h[1], b).
+  set h[2] to add32(h[2], c).
+  set h[3] to add32(h[3], d).
+  set h[4] to add32(h[4], e).
+  set h[5] to add32(h[5], f).
+  set h[6] to add32(h[6], g).
+  set h[7] to add32(h[7], hh).
+end
+
+# ---- public API ----------------------------------------------------------
+
+# Digest of a byte list (bytes 0..255) as 32 bytes.
+function hash_bytes(message as List[Any]) as List[Any]
+  if len(message) >= 536870912 then
+    raise "sha256: message too large (limit 512 MiB)".
+  end
+  let bit_len as Int be len(message) * 8.
+  if bit_len >= MAX_BITS then
+    raise "sha256: message too large for the 32-bit length field".
+  end
+  let data as List[Int] be [].
+  for i from 0 to len(message) - 1 do
+    Collections.push(data, Conversion.expect_int(message[i])).
+  end
+  Collections.push(data, 0x80).
+  while len(data) % 64 != 56 do
+    Collections.push(data, 0).
+  end
+  # 64-bit big-endian bit length; the high word is always zero here.
+  Collections.push(data, 0).
+  Collections.push(data, 0).
+  Collections.push(data, 0).
+  Collections.push(data, 0).
+  Collections.push(data, (bit_len / 16777216) % 256).
+  Collections.push(data, (bit_len / 65536) % 256).
+  Collections.push(data, (bit_len / 256) % 256).
+  Collections.push(data, bit_len % 256).
+  let h as List[Int] be [0, 0, 0, 0, 0, 0, 0, 0].
+  for i from 0 to 7 do
+    set h[i] to INIT_H[i].
+  end
+  let offset be 0.
+  while offset < len(data) do
+    compress(h, data, offset).
+    set offset to offset + 64.
+  end
+  let out as List[Any] be [].
+  for i from 0 to 7 do
+    Collections.push(out, (h[i] / 16777216) % 256).
+    Collections.push(out, (h[i] / 65536) % 256).
+    Collections.push(out, (h[i] / 256) % 256).
+    Collections.push(out, h[i] % 256).
+  end
+  return out.
+end
+
+# Digest of UTF-8 text as 32 bytes.
+function hash_text(text as Text) as List[Any]
+  return hash_bytes(Binary.str_bytes(text)).
+end
+
+# Lowercase hex digest of UTF-8 text.
+function hex_text(text as Text) as Text
+  return Binary.to_hex(hash_text(text)).
+end
+
+# Lowercase hex digest of a byte list.
+function hex_bytes(message as List[Any]) as Text
+  return Binary.to_hex(hash_bytes(message)).
+end
+
+# Compare two digests without leaking their first difference position
+# through timing. Both inputs must be byte lists of equal length.
+function equal_digest(a as List[Any], b as List[Any]) as Bool
+  if len(a) != len(b) then
+    return false.
+  end
+  let diff be 0.
+  for i from 0 to len(a) - 1 do
+    if Conversion.expect_int(a[i]) != Conversion.expect_int(b[i]) then
+      set diff to diff + 1.
+    end
+  end
+  return diff == 0.
+end

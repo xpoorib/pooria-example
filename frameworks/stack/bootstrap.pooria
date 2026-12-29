@@ -1,0 +1,165 @@
+# Application bootstrap shared by every server and CLI project here:
+# environment-driven configuration, database directory creation, demo-data
+# seeding, and a server banner with honest runtime notes.
+#
+# Configuration precedence: environment variable, then the value passed by
+# the project, then a documented default. `APP_SECRET` must be at least 16
+# characters; when it is absent a random development secret is generated
+# and printed with a warning, which means issued tokens stop working after
+# a restart. That is the correct behaviour for a demo and the wrong
+# behaviour for production, so docs/security.md says so.
+
+use Files.
+use Strings.
+use Conversion.
+use Collections.
+use DB.
+use Web.
+use "../core/values".
+use "../core/random".
+use "../orm/orm".
+
+type Config {
+  name as Text,
+  port as Int,
+  db_path as Text,
+  secret as Text,
+  env as Text,
+  base_url as Text
+}
+
+
+
+# Build a Config from the environment. options: name, port, db_path,
+# secret, base_url.
+
+# mkdir -p for the directory containing a file path.
+
+# Create a directory, including missing parents.
+
+# Open the configured database, creating its directory first.
+
+
+# Run `loader(db)` once, when the collection is empty. Returns true when it
+# ran. Used by every project's demo-data seeding.
+
+
+# Serve the Web app. Blocks until the process is interrupted.
+
+function env_text(name as Text, fallback as Text) as Text
+  let v as Text be Files.env(name).
+  if v == "" then
+    return fallback.
+  end
+  return v.
+end
+
+function env_int(name as Text, fallback as Int) as Int
+  let raw as Text be Files.env(name).
+  if raw == "" then
+    return fallback.
+  end
+  return values.int_of({"v": raw}, "v", fallback).
+end
+
+function config(options as Map[Any, Any]) as Config
+  let name as Text be values.text_of(options, "name", "pooria-app").
+  let env as Text be env_text("POORIA_ENV", "development").
+  let port as Int be env_int("PORT", values.int_of(options, "port", 8080)).
+  let db_path as Text be env_text("DB_PATH", values.text_of(options, "db_path", "./data/app.db")).
+  let secret as Text be env_text("APP_SECRET", values.text_of(options, "secret", "")).
+  if Strings.length(secret) < 16 then
+    set secret to random.hex(32).
+    print("[config] APP_SECRET is not set; generated an ephemeral development secret.").
+    print("[config] Tokens issued now will not verify after a restart. Set APP_SECRET (16+ chars) to persist them.").
+  end
+  return Config {
+    name: name,
+    port: port,
+    db_path: db_path,
+    secret: secret,
+    env: env,
+    base_url: env_text("BASE_URL", values.text_of(options, "base_url", "http://localhost:" + to_text(port)))
+  }.
+end
+
+function ensure_dir(dir as Text) as Void
+  if dir == "" or dir == "." or Files.exists(dir) then
+    return.
+  end
+  let parts as List[Any] be Strings.split(Strings.replace(dir, "\\", "/"), "/").
+  let built as Text be "".
+  if Strings.starts_with(dir, "/") then
+    set built to "".
+  end
+  for p in parts do
+    let piece as Text be Conversion.expect_text(p).
+    if piece != "" then
+      if built == "" then
+        set built to piece.
+      else
+        set built to built + "/" + piece.
+      end
+      if not Files.exists(built) then
+        Files.mkdir(built).
+      end
+    end
+  end
+end
+
+function ensure_parent_dir(path as Text) as Void
+  let last as Int be Strings.length(path) - 1.
+  let i be last.
+  while i >= 0 do
+    if path[i] == "/" then
+      let dir as Text be Strings.slice(path, 0, i).
+      if Strings.length(dir) > 0 and not Files.exists(dir) then
+        ensure_dir(dir).
+      end
+      return.
+    end
+    set i to i - 1.
+  end
+end
+
+function open_db(cfg as Config) as Db
+  ensure_parent_dir(cfg.db_path).
+  return DB.open(cfg.db_path).
+end
+
+function close_db(db as Db) as Void
+  attempt
+    DB.close(db).
+  rescue e as Error
+    # closing twice is not interesting during shutdown
+    return.
+  end
+end
+
+function seed_once(db as Db, collection as Text, loader as Func) as Bool
+  if orm.count(db, collection) > 0 then
+    return false.
+  end
+  loader(db).
+  return true.
+end
+
+function banner(cfg as Config, extras as Text) as Void
+  print("==============================================================").
+  print(" " + cfg.name).
+  print(" port    : " + to_text(cfg.port)).
+  print(" env     : " + cfg.env).
+  print(" database: " + cfg.db_path).
+  if extras != "" then
+    print(" " + extras).
+  end
+  print(" serving : " + cfg.base_url).
+  print(" stop    : Ctrl-C").
+  print("==============================================================").
+end
+
+function serve(app as Map[Any, Any], cfg as Config, extras as Text) as Void
+  banner(cfg, extras).
+  let host as Text be env_text("HOST", "0.0.0.0").
+  Web.serve(app, host, cfg.port).
+end

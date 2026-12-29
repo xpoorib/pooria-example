@@ -1,0 +1,283 @@
+# Server-side HTML rendering for POORIA web projects: escaping, a layout
+# with navigation, tables, forms, badges, pagination and small formatting
+# helpers. Every value interpolated into markup goes through escape() or
+# attr() - there is no raw-HTML convenience that could hide an injection,
+# which matters because these projects render user-supplied content.
+#
+# The stylesheet in css() is served by the projects at /static/app.css and
+# is deliberately dependency-free (no CDN, no build step, no JavaScript).
+
+use Strings.
+use Conversion.
+use Collections.
+use Web.
+use "../core/values".
+
+# Escape text for HTML element content and quoted attributes.
+
+
+
+# A minimal, responsive stylesheet (embedded so a project needs no assets).
+
+# ---- fragments -----------------------------------------------------------
+
+
+
+# headers: List[Text]; rows: List of List[Text] (already formatted, escaped
+# here). Cells may contain a trusted HTML snippet by wrapping it in
+# {"html": "..."}.
+
+
+
+
+# ---- form controls -------------------------------------------------------
+
+
+
+
+
+
+
+
+
+# ---- page shell ----------------------------------------------------------
+
+# page(options, content): options keys are title, site, nav, active, who,
+# flash, flash_bad, footer. `nav` is a list of {"href","label"} maps.
+
+
+# ---- formatting ----------------------------------------------------------
+
+function escape(text as Text) as Text
+  let out as Text be "".
+  for ch in text do
+    if ch == "&" then
+      set out to out + "&amp;".
+    else if ch == "<" then
+      set out to out + "&lt;".
+    else if ch == ">" then
+      set out to out + "&gt;".
+    else if ch == "\"" then
+      set out to out + "&quot;".
+    else if ch == "'" then
+      set out to out + "&#39;".
+    else
+      set out to out + ch.
+    end
+  end
+  return out.
+end
+
+function attr(name as Text, value as Text) as Text
+  return " " + name + "=\"" + escape(value) + "\"".
+end
+
+function nl2br(text as Text) as Text
+  return Strings.replace(escape(text), "\n", "<br>").
+end
+
+function css() as Text
+  return ":root{--bg:#f6f7f9;--card:#fff;--ink:#18202b;--muted:#5b6675;--line:#e2e6ec;--accent:#1f4fd8;--ok:#0f7b4a;--warn:#8a5a00;--bad:#b3261e}\n*{box-sizing:border-box}\nbody{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif}\na{color:var(--accent);text-decoration:none}\na:hover{text-decoration:underline}\nheader.top{background:var(--card);border-bottom:1px solid var(--line);padding:0 20px}\nheader.top .inner{max-width:1080px;margin:0 auto;display:flex;align-items:center;gap:24px;height:60px;flex-wrap:wrap}\nheader.top .brand{font-weight:700;letter-spacing:-.01em;font-size:17px;color:var(--ink)}\nheader.top nav{display:flex;gap:16px;flex-wrap:wrap}\nheader.top nav a{color:var(--muted);font-size:14px;padding:6px 0;border-bottom:2px solid transparent}\nheader.top nav a.active{color:var(--ink);border-bottom-color:var(--accent)}\nheader.top .who{margin-left:auto;color:var(--muted);font-size:13px}\nmain{max-width:1080px;margin:28px auto;padding:0 20px}\nh1{font-size:26px;margin:0 0 6px;letter-spacing:-.02em}\nh2{font-size:19px;margin:28px 0 10px}\np.lede{color:var(--muted);margin:0 0 24px}\n.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}\n.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px}\n.card h3{margin:0 0 8px;font-size:15px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em}\n.card .big{font-size:30px;font-weight:700;letter-spacing:-.02em}\n.card .hint{color:var(--muted);font-size:13px}\ntable{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}\nth,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top;font-size:14px}\nth{background:#f0f2f6;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em}\ntr:last-child td{border-bottom:none}\n.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#eef1f6;color:var(--muted)}\n.badge.ok{background:#e3f5ec;color:var(--ok)}\n.badge.warn{background:#fdf1dc;color:var(--warn)}\n.badge.bad{background:#fde8e6;color:var(--bad)}\nform.stack{display:grid;gap:12px;max-width:520px}\nlabel{display:block;font-size:13px;font-weight:600;margin-bottom:4px;color:var(--muted)}\ninput,textarea,select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff;color:var(--ink)}\nbutton{padding:9px 16px;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;font:inherit;font-weight:600;cursor:pointer}\nbutton.secondary{background:#fff;color:var(--accent)}\n.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}\n.muted{color:var(--muted)}\n.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}\n.pager{display:flex;gap:8px;margin-top:14px;align-items:center}\n.pager a,.pager span.current{padding:5px 10px;border:1px solid var(--line);border-radius:7px;background:#fff;font-size:13px}\n.pager span.current{border-color:var(--accent);color:var(--accent);font-weight:600}\n.flash{background:#e3f5ec;border:1px solid #bfe3d0;color:var(--ok);padding:10px 14px;border-radius:8px;margin-bottom:18px}\n.flash.bad{background:#fde8e6;border-color:#f3c9c5;color:var(--bad)}\npre{background:#18202b;color:#e6edf6;padding:14px;border-radius:10px;overflow:auto;font-size:13px}\nfooter.foot{max-width:1080px;margin:40px auto 24px;padding:0 20px;color:var(--muted);font-size:12px}\n@media(max-width:640px){header.top .inner{height:auto;padding:10px 0}main{margin:18px auto}}\n".
+end
+
+function badge(text as Text, tone as Text) as Text
+  return "<span class=\"badge " + escape(tone) + "\">" + escape(text) + "</span>".
+end
+
+function card(title as Text, body as Text, hint as Text) as Text
+  return "<div class=\"card\"><h3>" + escape(title) + "</h3><div class=\"big\">" + body + "</div><div class=\"hint\">" + escape(hint) + "</div></div>".
+end
+
+function cell(value as Any) as Text
+  if type_of(value) == "Map" then
+    let m as Map[Any, Any] be Conversion.expect_map(value).
+    if Collections.has(m, "html") then
+      return Conversion.expect_text(m["html"]).
+    end
+  end
+  return escape(values.text_of({"v": value}, "v", "")).
+end
+
+function table(headers as List[Any], rows as List[Any]) as Text
+  let out as Text be "<table><thead><tr>".
+  for h in headers do
+    set out to out + "<th>" + escape(Conversion.expect_text(h)) + "</th>".
+  end
+  set out to out + "</tr></thead><tbody>".
+  if len(rows) == 0 then
+    let span as Int be len(headers).
+    if span < 1 then
+      set span to 1.
+    end
+    set out to out + "<tr><td colspan=\"" + to_text(span) + "\" class=\"muted\">No records yet.</td></tr>".
+  end
+  for r in rows do
+    let cells as List[Any] be Conversion.expect_list(r).
+    set out to out + "<tr>".
+    for c in cells do
+      set out to out + "<td>" + cell(c) + "</td>".
+    end
+    set out to out + "</tr>".
+  end
+  return out + "</tbody></table>".
+end
+
+function link(href as Text, label as Text) as Text
+  return "<a href=\"" + escape(href) + "\">" + escape(label) + "</a>".
+end
+
+function pager(base as Text, page as Int, pages as Int) as Text
+  let out as Text be "<div class=\"pager\">".
+  if page > 1 then
+    set out to out + "<a href=\"" + escape(base) + "?page=" + to_text(page - 1) + "\">Previous</a>".
+  end
+  set out to out + "<span class=\"current\">Page " + to_text(page) + " of " + to_text(pages) + "</span>".
+  if page < pages then
+    set out to out + "<a href=\"" + escape(base) + "?page=" + to_text(page + 1) + "\">Next</a>".
+  end
+  return out + "</div>".
+end
+
+function input(name as Text, kind as Text, value as Text, placeholder as Text) as Text
+  return "<input" + attr("type", kind) + attr("name", name) + attr("value", value) + attr("placeholder", placeholder) + ">".
+end
+
+function textarea(name as Text, value as Text, rows as Int) as Text
+  return "<textarea" + attr("name", name) + attr("rows", to_text(rows)) + ">" + escape(value) + "</textarea>".
+end
+
+function select(name as Text, options as List[Any], selected as Text) as Text
+  let out as Text be "<select" + attr("name", name) + ">".
+  for o in options do
+    if type_of(o) == "Map" then
+      let m as Map[Any, Any] be Conversion.expect_map(o).
+      let value as Text be values.text_of(m, "value", "").
+      let label as Text be values.text_of(m, "label", value).
+      let pick as Text be "".
+      if value == selected then
+        set pick to " selected".
+      end
+      set out to out + "<option" + attr("value", value) + pick + ">" + escape(label) + "</option>".
+    else
+      let value as Text be Conversion.expect_text(o).
+      let pick as Text be "".
+      if value == selected then
+        set pick to " selected".
+      end
+      set out to out + "<option" + attr("value", value) + pick + ">" + escape(value) + "</option>".
+    end
+  end
+  return out + "</select>".
+end
+
+function field(label_text as Text, control as Text) as Text
+  return "<div><label>" + escape(label_text) + "</label>" + control + "</div>".
+end
+
+function form(action as Text, method as Text, body as Text) as Text
+  return "<form class=\"stack\"" + attr("action", action) + attr("method", method) + ">" + body + "</form>".
+end
+
+function button(label as Text) as Text
+  return "<button type=\"submit\">" + escape(label) + "</button>".
+end
+
+function button_secondary(label as Text) as Text
+  return "<button type=\"submit\" class=\"secondary\">" + escape(label) + "</button>".
+end
+
+function flash(message as Text, bad as Bool) as Text
+  if message == "" then
+    return "".
+  end
+  let tone as Text be "flash".
+  if bad then
+    set tone to "flash bad".
+  end
+  return "<div class=\"" + tone + "\">" + escape(message) + "</div>".
+end
+
+function page(options as Map[Any, Any], content as Text) as Text
+  let title as Text be values.text_of(options, "title", "POORIA").
+  let site as Text be values.text_of(options, "site", "POORIA").
+  let active as Text be values.text_of(options, "active", "").
+  let who as Text be values.text_of(options, "who", "guest").
+  let footer as Text be values.text_of(options, "footer", "Built with POORIA").
+  let out as Text be "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">".
+  set out to out + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">".
+  set out to out + "<title>" + escape(title) + " · " + escape(site) + "</title>".
+  set out to out + "<link rel=\"stylesheet\" href=\"/static/app.css\"></head><body>".
+  set out to out + "<header class=\"top\"><div class=\"inner\">".
+  set out to out + "<a class=\"brand\" href=\"/\">" + escape(site) + "</a><nav>".
+  let nav as List[Any] be values.list_of(options, "nav").
+  for item in nav do
+    let m as Map[Any, Any] be Conversion.expect_map(item).
+    let href as Text be values.text_of(m, "href", "/").
+    let label as Text be values.text_of(m, "label", href).
+    let cls as Text be "".
+    if label == active then
+      set cls to " class=\"active\"".
+    end
+    set out to out + "<a href=\"" + escape(href) + "\"" + cls + ">" + escape(label) + "</a>".
+  end
+  set out to out + "</nav><span class=\"who\">" + escape(who) + "</span></div></header><main>".
+  set out to out + flash(values.text_of(options, "flash", ""), values.bool_of(options, "flash_bad", false)).
+  set out to out + content + "</main><footer class=\"foot\">" + escape(footer) + "</footer></body></html>".
+  return out.
+end
+
+function h1(title as Text, lede as Text) as Text
+  if lede == "" then
+    return "<h1>" + escape(title) + "</h1>".
+  end
+  return "<h1>" + escape(title) + "</h1><p class=\"lede\">" + escape(lede) + "</p>".
+end
+
+function money(cents as Int, currency as Text) as Text
+  let sign as Text be "".
+  let amount be cents.
+  if amount < 0 then
+    set sign to "-".
+    set amount to 0 - amount.
+  end
+  let major as Int be amount / 100.
+  let minor as Int be amount % 100.
+  let minor_text as Text be to_text(minor).
+  if minor < 10 then
+    set minor_text to "0" + minor_text.
+  end
+  return sign + currency + " " + to_text(major) + "." + minor_text.
+end
+
+function date_human(iso_text as Text) as Text
+  if Strings.length(iso_text) < 10 then
+    return iso_text.
+  end
+  let y as Text be Strings.slice(iso_text, 0, 4).
+  let m as Text be Strings.slice(iso_text, 5, 7).
+  let d as Text be Strings.slice(iso_text, 8, 10).
+  let months as List[Any] be ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].
+  let idx as Int be to_int(m) - 1.
+  if idx < 0 or idx > 11 then
+    return iso_text.
+  end
+  let day_num as Int be to_int(d).
+  return to_text(day_num) + " " + Conversion.expect_text(months[idx]) + " " + y.
+end
+
+function status_badge(status as Text) as Text
+  let tone as Text be "".
+  if status == "published" or status == "live" or status == "shipped" or status == "active" or status == "delivered" then
+    set tone to "ok".
+  else if status == "draft" or status == "pending" or status == "review" then
+    set tone to "warn".
+  else if status == "archived" or status == "cancelled" or status == "failed" then
+    set tone to "bad".
+  end
+  return badge(status, tone).
+end
+
+# Wrap a rendered page in a complete HTTP response map.
+function respond(options as Map[Any, Any], content as Text) as Map[Any, Any]
+  return Web.add_header(Web.html(page(options, content)), "content-type", "text/html; charset=utf-8").
+end

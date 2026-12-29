@@ -1,0 +1,138 @@
+# Request-level authentication and authorisation for the Web/API stack.
+#
+# Design: one verification per request. The middleware verifies the bearer
+# token, writes the verified subject and scopes into the request's headers
+# (x-auth-subject, x-auth-scopes) and checks the required scope. Handlers
+# then read the already-verified identity with subject()/scopes()/
+# has_scope() and never re-verify the token.
+#
+# Error channel: faults raised here carry the "auth: " (401) and
+# "authz: " (403) prefixes. guard.errors() maps those, plus the API
+# module's "API: " prefix (400) and JSON faults (400), to JSON envelopes.
+# Register guard.errors() as the FIRST middleware.
+
+use Strings.
+use Collections.
+use Conversion.
+use JSON.
+use Web.
+use API.
+use "token".
+use "rbac".
+
+function bearer(req as Request) as Text
+  if not Collections.has(req.headers, "authorization") then
+    return "".
+  end
+  let raw as Text be req.headers["authorization"].
+  if not Strings.starts_with(Strings.lower(raw), "bearer ") then
+    return "".
+  end
+  return Strings.trim(Strings.slice(raw, 7, Strings.length(raw))).
+end
+
+# Verified claims for the request, or an "auth: ..." fault.
+function claims_of(req as Request, secret as Text) as Map[Any, Any]
+  let raw as Text be bearer(req).
+  if raw == "" then
+    raise "auth: missing bearer token".
+  end
+  attempt
+    return token.verify(raw, secret, 5).
+  rescue e as Error
+    raise "auth: " + e.message.
+  end
+end
+
+# Verify the bearer token, enforce a scope (when not empty) and write the
+# verified identity onto the request headers. Returns the claims. Raises
+# "auth: ..."/"authz: ..." faults on failure.
+function enforce(req as Request, secret as Text, required_scope as Text) as Map[Any, Any]
+  let claims as Map[Any, Any] be claims_of(req, secret).
+  if not Collections.has(claims, "sub") then
+    raise "auth: token has no subject".
+  end
+  let subject as Text be Conversion.expect_text(claims["sub"]).
+  let scopes as List[Any] be [].
+  if Collections.has(claims, "scopes") then
+    set scopes to Conversion.expect_list(claims["scopes"]).
+  end
+  if required_scope != "" then
+    if not rbac.allows(scopes, required_scope) then
+      raise "authz: " + rbac.denial(required_scope).
+    end
+  end
+  set req.headers["x-auth-subject"] to subject.
+  set req.headers["x-auth-scopes"] to JSON.stringify(scopes).
+  if Collections.has(claims, "sid") then
+    set req.headers["x-auth-session"] to Conversion.expect_text(claims["sid"]).
+  end
+  return claims.
+end
+
+# Middleware factory: require a valid token and, when required_scope is not
+# empty, that scope.
+function protect(secret as Text, required_scope as Text) as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    enforce(req, secret, required_scope).
+    return Conversion.expect_map(next(req)).
+  end.
+end
+
+# Direct call form for handlers registered through api/rest.pooria.
+function require(req as Request, secret as Text, required_scope as Text) as Map[Any, Any]
+  return enforce(req, secret, required_scope).
+end
+
+function subject(req as Request) as Text
+  if not Collections.has(req.headers, "x-auth-subject") then
+    return "".
+  end
+  return req.headers["x-auth-subject"].
+end
+
+function scopes(req as Request) as List[Any]
+  if not Collections.has(req.headers, "x-auth-scopes") then
+    return [].
+  end
+  attempt
+    return Conversion.expect_list(JSON.parse(req.headers["x-auth-scopes"])).
+  rescue e as Error
+    return [].
+  end
+end
+
+function has_scope(req as Request, scope as Text) as Bool
+  return rbac.allows(scopes(req), scope).
+end
+
+function session_id(req as Request) as Text
+  if not Collections.has(req.headers, "x-auth-session") then
+    return "".
+  end
+  return req.headers["x-auth-session"].
+end
+
+# Error mapping middleware. Superset of API.errors(): handles auth/authz
+# prefixes, the API validation prefix and JSON parse faults.
+function errors() as Func
+  return function(req as Request, next as Func) as Map[Any, Any]
+    attempt
+      return Conversion.expect_map(next(req)).
+    rescue e as Error
+      if e.kind == "json" then
+        return API.bad_request("invalid JSON body: " + e.message).
+      end
+      if Strings.starts_with(e.message, "auth: ") then
+        return API.unauthorized(Strings.slice(e.message, 6, Strings.length(e.message))).
+      end
+      if Strings.starts_with(e.message, "authz: ") then
+        return API.forbidden(Strings.slice(e.message, 8, Strings.length(e.message))).
+      end
+      if Strings.starts_with(e.message, "API: ") then
+        return API.bad_request(Strings.slice(e.message, 5, Strings.length(e.message))).
+      end
+      raise e.
+    end
+  end.
+end
